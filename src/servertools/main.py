@@ -1,0 +1,40 @@
+import uvicorn
+from fastapi import APIRouter, Depends, FastAPI
+
+from servertools.core.config import get_settings
+from servertools.core.docs import register_dark_docs
+from servertools.core.exceptions import register_exception_handlers
+from servertools.core.security import verify_api_key
+from servertools.domains.health.router import router as health_router
+from servertools.domains.music.router import router as music_router
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(title=settings.app_name, docs_url=None)
+
+    register_exception_handlers(app)
+    register_dark_docs(app)
+
+    # Public routes (e.g. health/readiness probes)
+    app.include_router(health_router)
+
+    # Protected domain APIs — mount new vertical slices here
+    api_v1 = APIRouter(prefix="/api/v1", dependencies=[Depends(verify_api_key)])
+    api_v1.include_router(music_router)
+    app.include_router(api_v1)
+
+    return app
+
+
+app = create_app()
+
+
+def run() -> None:
+    settings = get_settings()
+    uvicorn.run(
+        "servertools.main:app",
+        host=settings.host,
+        port=settings.port,
+        reload=settings.app_env == "development",
+    )

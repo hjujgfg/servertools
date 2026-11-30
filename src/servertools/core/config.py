@@ -17,6 +17,11 @@ class Settings(BaseSettings):
     api_key: str = ""
     lastfm_api_key: str = ""
     lastfm_username: str = ""
+    deepinfra_api_key: str = ""
+    deepinfra_model: str = "google/gemma-4-31B-it"
+    weather_default_lat: float = 53.3498
+    weather_default_lon: float = -6.2603
+    weather_cache_ttl_seconds: int = 1800
 
 
 @lru_cache

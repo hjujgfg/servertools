@@ -7,6 +7,7 @@ from servertools.core.exceptions import register_exception_handlers
 from servertools.core.security import verify_api_key
 from servertools.domains.health.router import router as health_router
 from servertools.domains.music.router import router as music_router
+from servertools.domains.weather.router import router as weather_router
 
 
 def create_app() -> FastAPI:
@@ -22,6 +23,7 @@ def create_app() -> FastAPI:
     # Protected domain APIs — mount new vertical slices here
     api_v1 = APIRouter(prefix="/api/v1", dependencies=[Depends(verify_api_key)])
     api_v1.include_router(music_router)
+    api_v1.include_router(weather_router)
     app.include_router(api_v1)
 
     return app

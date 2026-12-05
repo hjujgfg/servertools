@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily SQLite backup for servertools
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

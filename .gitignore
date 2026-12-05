@@ -225,6 +225,8 @@ __marimo__/
 AGENTS.md
 GEMINI.md
 deploy/*.service
+deploy/*.timer
+deploy/backup.env
 data/
 *.db
 *.db-wal

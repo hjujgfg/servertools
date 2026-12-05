@@ -47,3 +47,16 @@ Mount the router on `api_v1` in `src/servertools/main.py`.
 
 To keep the user service running after logout / across reboots, run once: `sudo loginctl enable-linger "$USER"`.
 Re-running `./deploy/setup.sh --install-service` after `git pull` upgrades dependencies and restarts the service. Logs: `journalctl --user -u servertools -f`.
+
+## Backup SQLite DB (Mini-PC / Tailscale)
+
+Run on the machine pulling backups (uses SQLite's online `.backup()` API over SSH so WAL writes are safe):
+
+```bash
+cp deploy/backup.env.example deploy/backup.env
+# edit deploy/backup.env (set BACKUP_REMOTE_HOST and BACKUP_REMOTE_DB)
+./deploy/backup.sh                   # test a single backup
+./deploy/backup.sh --install-timer   # install daily systemd --user timer pointing at this repo
+```
+
+Check timer/logs: `systemctl --user list-timers servertools-backup.timer` / `journalctl --user -u servertools-backup`.

@@ -1,0 +1,9 @@
+[Unit]
+Description=Pull SQLite backup for servertools over Tailscale
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__APP_DIR__
+ExecStart=__APP_DIR__/deploy/backup.sh

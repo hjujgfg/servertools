@@ -225,3 +225,7 @@ __marimo__/
 AGENTS.md
 GEMINI.md
 deploy/*.service
+data/
+*.db
+*.db-wal
+*.db-shm

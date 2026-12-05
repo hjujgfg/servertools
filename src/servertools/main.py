@@ -6,6 +6,7 @@ from servertools.core.docs import register_dark_docs
 from servertools.core.exceptions import register_exception_handlers
 from servertools.core.security import verify_api_key
 from servertools.domains.health.router import router as health_router
+from servertools.domains.music.router import listenbrainz_router
 from servertools.domains.music.router import router as music_router
 from servertools.domains.weather.router import router as weather_router
 
@@ -19,6 +20,9 @@ def create_app() -> FastAPI:
 
     # Public routes (e.g. health/readiness probes)
     app.include_router(health_router)
+
+    # ListenBrainz-compatible scrobble endpoints (/1/validate-token, /1/submit-listens)
+    app.include_router(listenbrainz_router)
 
     # Protected domain APIs — mount new vertical slices here
     api_v1 = APIRouter(prefix="/api/v1", dependencies=[Depends(verify_api_key)])

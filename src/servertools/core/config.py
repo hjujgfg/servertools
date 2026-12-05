@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     weather_default_lat: float = 53.3498
     weather_default_lon: float = -6.2603
     weather_cache_ttl_seconds: int = 1800
+    db_path: str = "data/servertools.db"
 
 
 @lru_cache

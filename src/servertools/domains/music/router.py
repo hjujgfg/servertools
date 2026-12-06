@@ -6,13 +6,20 @@ import httpx
 from fastapi import APIRouter, Depends, Header, Query
 
 from servertools.core.config import Settings, get_settings
+from servertools.core.exceptions import DomainError
 from servertools.core.security import (
     extract_listenbrainz_token,
     is_valid_listenbrainz_token,
     verify_listenbrainz_token,
+    verify_webhook_api_key,
 )
 from servertools.domains.music.client import LastFmClient
-from servertools.domains.music.repository import ScrobbleRecord, SqliteScrobbleRepository
+from servertools.domains.music.repository import (
+    ScrobbleRecord,
+    SqliteScrobbleRepository,
+    SqliteTrackTagRepository,
+    TrackTagRecord,
+)
 from servertools.domains.music.schemas import (
     ListenBrainzSubmitRequest,
     ListenBrainzSubmitResponse,
@@ -21,6 +28,12 @@ from servertools.domains.music.schemas import (
     ScrobbleCreateRequest,
     ScrobbleResponse,
     TrackRecommendation,
+    TrackTagCreateRequest,
+    TrackTagDeleteResponse,
+    TrackTagResponse,
+    WebScrobblerSong,
+    WebScrobblerWebhookRequest,
+    WebScrobblerWebhookResponse,
 )
 from servertools.domains.music.scrobble_service import ScrobbleInput, ScrobbleService
 from servertools.domains.music.service import (
@@ -28,9 +41,11 @@ from servertools.domains.music.service import (
     MusicRecommendation,
     MusicRecommendationService,
 )
+from servertools.domains.music.tag_service import TrackTagService
 
 router = APIRouter(prefix="/music", tags=["music"])
 listenbrainz_router = APIRouter(prefix="/1", tags=["listenbrainz"])
+webhook_router = APIRouter(prefix="/api/v1/music/webhooks", tags=["webhooks"])
 
 _daily_cache: DailyCache = {}
 
@@ -74,6 +89,25 @@ def get_scrobble_service(
 ) -> ScrobbleService:
     repo = SqliteScrobbleRepository(settings.db_path)
     return ScrobbleService(repository=repo)
+
+
+def get_track_tag_service(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TrackTagService:
+    repo = SqliteTrackTagRepository(settings.db_path)
+    return TrackTagService(repository=repo)
+
+
+def _to_tag_response(
+    record: TrackTagRecord, *, created: bool | None = None
+) -> TrackTagResponse:
+    return TrackTagResponse(
+        artist=record.artist,
+        track=record.track,
+        tag=record.tag,
+        created_at=record.created_at.isoformat(),
+        created=created,
+    )
 
 
 @router.get(
@@ -146,6 +180,54 @@ def list_scrobbles(
     return [_to_scrobble_response(rec) for rec in records]
 
 
+@router.post(
+    "/tracks/tags",
+    response_model=TrackTagResponse,
+    response_model_exclude_none=True,
+)
+def add_track_tag(
+    body: TrackTagCreateRequest,
+    service: Annotated[TrackTagService, Depends(get_track_tag_service)],
+) -> TrackTagResponse:
+    record, created = service.add_tag(artist=body.artist, track=body.track, tag=body.tag)
+    return _to_tag_response(record, created=created)
+
+
+@router.delete(
+    "/tracks/tags",
+    response_model=TrackTagDeleteResponse,
+)
+def delete_track_tag(
+    artist: Annotated[str, Query(min_length=1)],
+    track: Annotated[str, Query(min_length=1)],
+    tag: Annotated[str, Query(min_length=1)],
+    service: Annotated[TrackTagService, Depends(get_track_tag_service)],
+) -> TrackTagDeleteResponse:
+    deleted = service.remove_tag(artist=artist, track=track, tag=tag)
+    return TrackTagDeleteResponse(deleted=deleted)
+
+
+@router.get(
+    "/tracks/tags",
+    response_model=list[TrackTagResponse],
+    response_model_exclude_none=True,
+)
+def list_track_tags(
+    service: Annotated[TrackTagService, Depends(get_track_tag_service)],
+    tag: Annotated[str | None, Query(description="List tracks with this tag")] = None,
+    artist: Annotated[str | None, Query(description="Artist name (use with track)")] = None,
+    track: Annotated[str | None, Query(description="Track name (use with artist)")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[TrackTagResponse]:
+    if tag is not None:
+        records = service.list_tracks_by_tag(tag=tag, limit=limit)
+    elif artist is not None and track is not None:
+        records = service.list_tags_for_track(artist=artist, track=track)
+    else:
+        raise DomainError("Provide either 'tag' or both 'artist' and 'track'")
+    return [_to_tag_response(rec) for rec in records]
+
+
 @listenbrainz_router.get(
     "/validate-token",
     response_model=ListenBrainzValidateTokenResponse,
@@ -196,3 +278,61 @@ def submit_listenbrainz_listens(
     ]
     service.record_batch(items)
     return ListenBrainzSubmitResponse(status="ok")
+
+
+def _extract_web_scrobbler_song(
+    song: WebScrobblerSong, event_time_ms: int | float | None
+) -> tuple[str | None, str | None, str | None, datetime | None]:
+    proc = song.processed
+    parsed = song.parsed
+    artist = (proc.artist if proc and proc.artist else None) or (parsed.artist if parsed else None)
+    track = (proc.track if proc and proc.track else None) or (parsed.track if parsed else None)
+    album = (proc.album if proc and proc.album else None) or (parsed.album if parsed else None)
+
+    played_at: datetime | None = None
+    if song.metadata and song.metadata.startTimestamp is not None:
+        played_at = datetime.fromtimestamp(song.metadata.startTimestamp, tz=UTC)
+    elif event_time_ms is not None:
+        played_at = datetime.fromtimestamp(event_time_ms / 1000.0, tz=UTC)
+
+    return artist, track, album, played_at
+
+
+@webhook_router.post(
+    "/web-scrobbler",
+    response_model=WebScrobblerWebhookResponse,
+    dependencies=[Depends(verify_webhook_api_key)],
+)
+def handle_web_scrobbler_webhook(
+    body: WebScrobblerWebhookRequest,
+    scrobble_service: Annotated[ScrobbleService, Depends(get_scrobble_service)],
+    tag_service: Annotated[TrackTagService, Depends(get_track_tag_service)],
+) -> WebScrobblerWebhookResponse:
+    event = body.eventName.strip().lower()
+
+    if event in {"loved", "unloved"}:
+        if body.data.song is None:
+            return WebScrobblerWebhookResponse(status="ignored", event=event)
+        artist, track, _, _ = _extract_web_scrobbler_song(body.data.song, body.time)
+        if not artist or not track:
+            return WebScrobblerWebhookResponse(status="ignored", event=event)
+        is_loved = body.data.isLoved if body.data.isLoved is not None else (event == "loved")
+        tag_service.set_loved(artist=artist, track=track, is_loved=is_loved)
+        return WebScrobblerWebhookResponse(status="ok", event=event, processed=1)
+
+    if event == "scrobble":
+        songs = body.data.songs or ([body.data.song] if body.data.song is not None else [])
+        count = 0
+        for song in songs:
+            artist, track, album, played_at = _extract_web_scrobbler_song(song, body.time)
+            if artist and track:
+                scrobble_service.record(
+                    artist=artist,
+                    track=track,
+                    album=album,
+                    played_at=played_at,
+                )
+                count += 1
+        return WebScrobblerWebhookResponse(status="ok", event=event, processed=count)
+
+    return WebScrobblerWebhookResponse(status="ignored", event=event)

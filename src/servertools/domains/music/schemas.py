@@ -74,3 +74,66 @@ class ListenBrainzValidateTokenResponse(BaseModel):
 
 class ListenBrainzSubmitResponse(BaseModel):
     status: str = "ok"
+
+
+class TrackTagCreateRequest(BaseModel):
+    artist: str = Field(min_length=1)
+    track: str = Field(min_length=1)
+    tag: str = Field(min_length=1)
+
+
+class TrackTagResponse(BaseModel):
+    artist: str
+    track: str
+    tag: str
+    created_at: str
+    created: bool | None = None
+
+
+class TrackTagDeleteResponse(BaseModel):
+    deleted: bool
+
+
+class WebScrobblerTrackFields(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    artist: str | None = None
+    track: str | None = None
+    album: str | None = None
+
+
+class WebScrobblerSongMetadata(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    startTimestamp: int | float | None = None
+
+
+class WebScrobblerSong(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    processed: WebScrobblerTrackFields | None = None
+    parsed: WebScrobblerTrackFields | None = None
+    metadata: WebScrobblerSongMetadata | None = None
+
+
+class WebScrobblerWebhookData(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    song: WebScrobblerSong | None = None
+    songs: list[WebScrobblerSong] | None = None
+    isLoved: bool | None = None
+    currentlyPlaying: bool | None = None
+
+
+class WebScrobblerWebhookRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    eventName: str
+    time: int | float | None = None
+    data: WebScrobblerWebhookData = Field(default_factory=WebScrobblerWebhookData)
+
+
+class WebScrobblerWebhookResponse(BaseModel):
+    status: str
+    event: str
+    processed: int = 0

@@ -18,6 +18,15 @@ CREATE TABLE IF NOT EXISTS scrobbles (
 );
 CREATE INDEX IF NOT EXISTS idx_scrobbles_played_at ON scrobbles(played_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scrobbles_artist ON scrobbles(artist COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS track_tags (
+    artist TEXT NOT NULL,
+    track TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (artist COLLATE NOCASE, track COLLATE NOCASE, tag COLLATE NOCASE)
+);
+CREATE INDEX IF NOT EXISTS idx_track_tags_tag ON track_tags(tag COLLATE NOCASE);
 """
 
 
@@ -28,6 +37,14 @@ class ScrobbleRecord:
     track: str
     album: str | None
     played_at: datetime
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class TrackTagRecord:
+    artist: str
+    track: str
+    tag: str
     created_at: datetime
 
 
@@ -42,6 +59,22 @@ class ScrobbleRepository(Protocol):
     ) -> tuple[ScrobbleRecord, bool]: ...
 
     def list_recent(self, *, limit: int = 20) -> list[ScrobbleRecord]: ...
+
+
+class TrackTagRepository(Protocol):
+    def add_tag(
+        self,
+        *,
+        artist: str,
+        track: str,
+        tag: str,
+    ) -> tuple[TrackTagRecord, bool]: ...
+
+    def remove_tag(self, *, artist: str, track: str, tag: str) -> bool: ...
+
+    def list_tags_for_track(self, *, artist: str, track: str) -> list[TrackTagRecord]: ...
+
+    def list_tracks_by_tag(self, *, tag: str, limit: int = 50) -> list[TrackTagRecord]: ...
 
 
 def _to_utc_iso(dt: datetime) -> str:
@@ -127,3 +160,94 @@ class SqliteScrobbleRepository:
                 (limit,),
             ).fetchall()
         return [_row_to_record(row) for row in rows]
+
+
+def _row_to_tag_record(row: sqlite3.Row) -> TrackTagRecord:
+    return TrackTagRecord(
+        artist=str(row["artist"]),
+        track=str(row["track"]),
+        tag=str(row["tag"]),
+        created_at=_parse_utc_iso(str(row["created_at"])),
+    )
+
+
+class SqliteTrackTagRepository:
+    """SQLite-backed persistence for track tags (including 'liked')."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self._db_path = db_path
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with sqlite_connection(self._db_path) as conn:
+            conn.executescript(_SCHEMA_SQL)
+
+    def add_tag(
+        self,
+        *,
+        artist: str,
+        track: str,
+        tag: str,
+    ) -> tuple[TrackTagRecord, bool]:
+        created_iso = _to_utc_iso(datetime.now(UTC))
+        with sqlite_connection(self._db_path) as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO track_tags (artist, track, tag, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (artist, track, tag, created_iso),
+            )
+            created = cur.rowcount > 0
+            row = conn.execute(
+                """
+                SELECT artist, track, tag, created_at
+                FROM track_tags
+                WHERE artist = ? COLLATE NOCASE
+                  AND track = ? COLLATE NOCASE
+                  AND tag = ? COLLATE NOCASE
+                """,
+                (artist, track, tag),
+            ).fetchone()
+        return _row_to_tag_record(row), created
+
+    def remove_tag(self, *, artist: str, track: str, tag: str) -> bool:
+        with sqlite_connection(self._db_path) as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM track_tags
+                WHERE artist = ? COLLATE NOCASE
+                  AND track = ? COLLATE NOCASE
+                  AND tag = ? COLLATE NOCASE
+                """,
+                (artist, track, tag),
+            )
+        return cur.rowcount > 0
+
+    def list_tags_for_track(self, *, artist: str, track: str) -> list[TrackTagRecord]:
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT artist, track, tag, created_at
+                FROM track_tags
+                WHERE artist = ? COLLATE NOCASE
+                  AND track = ? COLLATE NOCASE
+                ORDER BY created_at DESC, tag ASC
+                """,
+                (artist, track),
+            ).fetchall()
+        return [_row_to_tag_record(row) for row in rows]
+
+    def list_tracks_by_tag(self, *, tag: str, limit: int = 50) -> list[TrackTagRecord]:
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT artist, track, tag, created_at
+                FROM track_tags
+                WHERE tag = ? COLLATE NOCASE
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (tag, limit),
+            ).fetchall()
+        return [_row_to_tag_record(row) for row in rows]

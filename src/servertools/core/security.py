@@ -56,3 +56,19 @@ def verify_listenbrainz_token(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing ListenBrainz token",
         )
+
+
+def verify_webhook_api_key(
+    provided_header: Annotated[str | None, Security(_api_key_header)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    api_key: Annotated[str | None, Query()] = None,
+) -> None:
+    """Enforce API_KEY via X-API-Key header or ?api_key= query param (for webhooks)."""
+    if not settings.api_key:
+        return
+    provided = provided_header or api_key
+    if not provided or not secrets.compare_digest(provided, settings.api_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing API key",
+        )

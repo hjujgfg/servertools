@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -6,6 +7,8 @@ from zoneinfo import ZoneInfo
 from servertools.core.exceptions import UpstreamError
 from servertools.core.llm import LLMClient
 from servertools.domains.weather.client import HourlyForecast, WeatherForecastClient
+
+logger = logging.getLogger("servertools.weather")
 
 _DUBLIN_TZ = ZoneInfo("Europe/Dublin")
 _FALLBACK_MARKER = "*"
@@ -168,7 +171,8 @@ class WeatherService:
             summary_text = _clean_llm_summary(raw_summary)
             if not summary_text:
                 raise UpstreamError("Empty summary after cleanup")
-        except UpstreamError:
+        except UpstreamError as exc:
+            logger.warning("Weather LLM summary failed, using fallback: %s", exc.message)
             fallback = True
             summary_text = _build_fallback_summary(window)
 

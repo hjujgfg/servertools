@@ -1,3 +1,5 @@
+import logging
+
 import uvicorn
 from fastapi import APIRouter, Depends, FastAPI
 
@@ -12,7 +14,17 @@ from servertools.domains.music.router import webhook_router as music_webhook_rou
 from servertools.domains.weather.router import router as weather_router
 
 
+def _configure_logging() -> None:
+    app_logger = logging.getLogger("servertools")
+    app_logger.setLevel(logging.INFO)
+    if not app_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s: [%(name)s] %(message)s"))
+        app_logger.addHandler(handler)
+
+
 def create_app() -> FastAPI:
+    _configure_logging()
     settings = get_settings()
     app = FastAPI(title=settings.app_name, docs_url=None)
 

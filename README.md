@@ -46,7 +46,29 @@ Mount the router on `api_v1` in `src/servertools/main.py`.
 ```
 
 To keep the user service running after logout / across reboots, run once: `sudo loginctl enable-linger "$USER"`.
-Re-running `./deploy/setup.sh --install-service` after `git pull` upgrades dependencies and restarts the service. Logs: `journalctl --user -u servertools -f`.
+Re-running `./deploy/setup.sh --install-service` after `git pull` upgrades dependencies and restarts the service (or run `./deploy/update.sh` to do both with locking and a `/health` check). Logs: `journalctl --user -u servertools -f`.
+
+### Automated Push Deploy (GitHub Actions)
+
+Pushing to `main` runs lint + tests in `.github/workflows/deploy.yml` and, on success, deploys via SSH by invoking `deploy/update.sh`.
+
+One-time setup:
+
+1. **Generate a dedicated deploy key** (no passphrase):
+   ```bash
+   ssh-keygen -t ed25519 -C "servertools-deploy" -f ~/.ssh/servertools_deploy -N ""
+   ```
+2. **Restrict the public key on the host** in `~/.ssh/authorized_keys` so it can only run `deploy/update.sh`:
+   ```text
+   command="/absolute/path/to/servertools/deploy/update.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... servertools-deploy
+   ```
+3. **Add repository Secrets** in GitHub (*Settings → Secrets and variables → Actions*):
+   - `DEPLOY_HOST` — host IP or domain
+   - `DEPLOY_USER` — Linux username on the host
+   - `DEPLOY_SSH_KEY` — contents of `~/.ssh/servertools_deploy` (private key)
+   - `DEPLOY_PORT` *(optional)* — SSH port if not `22`
+   - `DEPLOY_SSH_KNOWN_HOSTS` *(optional)* — output of `ssh-keyscan -H <host>` to pin the host key
+4. *(Optional)* Add repository **Variable** `DEPLOY_APP_DIR` if the repo is not at `~/servertools` (only needed if you don't use `command="..."` in `authorized_keys`).
 
 ## Backup SQLite DB (Mini-PC / Tailscale)
 

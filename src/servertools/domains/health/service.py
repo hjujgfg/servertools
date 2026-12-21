@@ -17,7 +17,7 @@ class HealthService:
 
     def check(self) -> HealthSnapshot:
         return HealthSnapshot(
-            status="ok",
+            status="okkk",
             app=self._app_name,
             env=self._app_env,
         )

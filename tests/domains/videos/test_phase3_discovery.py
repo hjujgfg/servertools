@@ -597,23 +597,29 @@ def test_pick_and_gems_endpoints(tmp_path: Path) -> None:
     assert gems.status_code == 200
     assert [g["video_id"] for g in gems.json()["items"]] == ["gemLis00001", "gemLis00002"]
 
-    # /pick with mode=listening&length=mealtime rotates away from recently picked video
-    pick1 = client.get("/api/v1/videos/pick", params={"mode": "listening", "length": "mealtime"})
+    # /pick with experience_mode=listening&length_bucket=mealtime rotates away from recent pick
+    pick1 = client.get(
+        "/api/v1/videos/pick",
+        params={"experience_mode": "listening", "length_bucket": "mealtime"},
+    )
     assert pick1.status_code == 200
     first_id = pick1.json()["video_id"]
     assert first_id in {"gemLis00001", "gemLis00002"}
 
     now[0] += timedelta(minutes=5)
-    pick2 = client.get("/api/v1/videos/pick", params={"mode": "listening", "length": "mealtime"})
+    pick2 = client.get(
+        "/api/v1/videos/pick",
+        params={"experience_mode": "listening", "length_bucket": "mealtime"},
+    )
     assert pick2.status_code == 200
     second_id = pick2.json()["video_id"]
     assert second_id in {"gemLis00001", "gemLis00002"}
     assert second_id != first_id
 
-    # /pick with mode=visual&topic=cybersecurity returns matching visual doc
+    # /pick with experience_mode=visual&topic=cybersecurity returns matching visual doc
     vis_pick = client.get(
         "/api/v1/videos/pick",
-        params={"mode": "visual", "topic": "cybersecurity"},
+        params={"experience_mode": "visual", "topic": "cybersecurity"},
     )
     assert vis_pick.status_code == 200
     assert vis_pick.json()["experience_mode"] == "visual"

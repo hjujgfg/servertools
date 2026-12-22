@@ -242,26 +242,18 @@ def get_video_feed(
 )
 def pick_curated_video(
     service: Annotated[VideoDiscoveryService, Depends(get_video_service)],
-    mode: Annotated[
-        ExperienceMode | None,
-        Query(description="Preferred experience mode (visual, listening, hybrid)"),
-    ] = None,
-    experience_mode: Annotated[
-        ExperienceMode | None,
-        Query(description="Alias for mode (visual, listening, hybrid)"),
-    ] = None,
-    length: Annotated[
-        LengthBucket | None,
-        Query(description="Preferred length bucket (bite, mealtime, deep_dive, feature)"),
-    ] = None,
-    length_bucket: Annotated[
-        LengthBucket | None,
-        Query(description="Alias for length (bite, mealtime, deep_dive, feature)"),
-    ] = None,
     topic: Annotated[str | None, Query(description="Filter by normalized topic tag")] = None,
     language: Annotated[
         str | None,
         Query(description="Comma-separated ISO 639-1 language codes (e.g. 'en' or 'en,ru')"),
+    ] = None,
+    length_bucket: Annotated[
+        LengthBucket | None,
+        Query(description="Filter by length bucket (bite, mealtime, deep_dive, feature)"),
+    ] = None,
+    experience_mode: Annotated[
+        ExperienceMode | None,
+        Query(description="Filter by experience mode (visual, listening, hybrid)"),
     ] = None,
     min_craft_score: Annotated[
         float | None,
@@ -275,8 +267,8 @@ def pick_curated_video(
     picked = service.pick_video(
         topic=topic,
         languages=_parse_languages(language),
-        length_bucket=length or length_bucket,
-        experience_mode=mode or experience_mode,
+        length_bucket=length_bucket,
+        experience_mode=experience_mode,
         min_craft_score=min_craft_score,
         unknown_channels_only=unknown_channels_only,
     )

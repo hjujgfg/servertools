@@ -25,6 +25,14 @@ _YOUTUBE_URL_IN_TEXT_RE = re.compile(
     r"([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
+_YOUTUBE_CHANNEL_ID_IN_TEXT_RE = re.compile(
+    r"https?://(?:(?:www|m)\.)?youtube\.com/channel/(UC[A-Za-z0-9_-]{20,26})(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+_YOUTUBE_HANDLE_IN_TEXT_RE = re.compile(
+    r"https?://(?:(?:www|m)\.)?youtube\.com/(@[A-Za-z0-9._-]{3,30})(?![A-Za-z0-9._-])",
+    re.IGNORECASE,
+)
 _ISO8601_DURATION_RE = re.compile(
     r"^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$"
 )
@@ -85,6 +93,14 @@ class YouTubeComment:
     published_at: datetime | None = None
 
 
+@dataclass(frozen=True)
+class DiscoveredCandidate:
+    video_id: str
+    discovered_via: str
+    title_hint: str | None = None
+    score_hint: int | None = None
+
+
 class YouTubeClient(Protocol):
     async def get_videos(self, video_ids: Sequence[str]) -> list[YouTubeVideoMeta]: ...
 
@@ -93,6 +109,20 @@ class YouTubeClient(Protocol):
     async def get_top_comments(
         self, video_id: str, *, max_results: int = 20
     ) -> list[YouTubeComment]: ...
+
+    async def search_videos(
+        self,
+        query: str,
+        *,
+        video_duration: str = "long",
+        published_after: datetime | None = None,
+        max_results: int = 50,
+        relevance_language: str | None = None,
+    ) -> list[DiscoveredCandidate]: ...
+
+    async def get_featured_channels(self, channel_id: str) -> list[str]: ...
+
+    async def resolve_channel_handle(self, handle: str) -> str | None: ...
 
 
 def extract_video_id(url_or_id: str) -> str:
@@ -338,6 +368,110 @@ class YouTubeDataClient:
             )
         return comments
 
+    async def search_videos(
+        self,
+        query: str,
+        *,
+        video_duration: str = "long",
+        published_after: datetime | None = None,
+        max_results: int = 50,
+        relevance_language: str | None = None,
+    ) -> list[DiscoveredCandidate]:
+        clean_q = query.strip()
+        if not clean_q:
+            return []
+        params: dict[str, Any] = {
+            "part": "snippet",
+            "type": "video",
+            "q": clean_q,
+            "order": "relevance",
+            "maxResults": max(1, min(max_results, 50)),
+        }
+        if video_duration in {"short", "medium", "long"}:
+            params["videoDuration"] = video_duration
+        if published_after is not None:
+            utc_dt = (
+                published_after.astimezone(UTC)
+                if published_after.tzinfo is not None
+                else published_after.replace(tzinfo=UTC)
+            )
+            params["publishedAfter"] = utc_dt.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if relevance_language:
+            params["relevanceLanguage"] = relevance_language.strip().lower()
+
+        payload = await self._get("search", params)
+        if not payload:
+            return []
+
+        seen: set[str] = set()
+        results: list[DiscoveredCandidate] = []
+        for item in payload.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            vid = str(item.get("id", {}).get("videoId") or "").strip()
+            if not vid or not _VIDEO_ID_RE.fullmatch(vid) or vid in seen:
+                continue
+            seen.add(vid)
+            title = str(item.get("snippet", {}).get("title") or "").strip() or None
+            results.append(
+                DiscoveredCandidate(
+                    video_id=vid,
+                    discovered_via="search_probe",
+                    title_hint=title,
+                )
+            )
+        return results
+
+    async def get_featured_channels(self, channel_id: str) -> list[str]:
+        clean_id = channel_id.strip()
+        if not clean_id:
+            return []
+        payload = await self._get(
+            "channelSections",
+            {
+                "part": "contentDetails",
+                "channelId": clean_id,
+            },
+            allow_error_reasons=frozenset({"channelNotFound", "channelClosed"}),
+        )
+        if not payload:
+            return []
+
+        seen: set[str] = set()
+        featured: list[str] = []
+        for item in payload.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            channels = item.get("contentDetails", {}).get("channels")
+            if not isinstance(channels, list):
+                continue
+            for cid in channels:
+                clean_cid = str(cid or "").strip()
+                if clean_cid and clean_cid != clean_id and clean_cid not in seen:
+                    seen.add(clean_cid)
+                    featured.append(clean_cid)
+        return featured
+
+    async def resolve_channel_handle(self, handle: str) -> str | None:
+        clean = handle.strip().lstrip("@")
+        if not clean:
+            return None
+        payload = await self._get(
+            "channels",
+            {
+                "part": "id",
+                "forHandle": clean,
+                "maxResults": 1,
+            },
+        )
+        if not payload:
+            return None
+        items = payload.get("items")
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            cid = str(items[0].get("id") or "").strip()
+            return cid or None
+        return None
+
 
 def _parse_video_item(item: dict[str, Any]) -> YouTubeVideoMeta | None:
     video_id = str(item.get("id") or "").strip()
@@ -433,14 +567,6 @@ def _parse_channel_item(item: dict[str, Any]) -> YouTubeChannelMeta | None:
     )
 
 
-@dataclass(frozen=True)
-class DiscoveredCandidate:
-    video_id: str
-    discovered_via: str
-    title_hint: str | None = None
-    score_hint: int | None = None
-
-
 class YouTubeRssDiscoveryClient(Protocol):
     async def fetch_channel_videos(self, channel_id: str) -> list[DiscoveredCandidate]: ...
 
@@ -470,6 +596,30 @@ def extract_youtube_video_ids_from_text(text: str | None) -> list[str]:
             seen.add(vid)
             ids.append(vid)
     return ids
+
+
+def extract_youtube_channel_refs_from_text(text: str | None) -> tuple[list[str], list[str]]:
+    """Extract unique YouTube channel IDs (UC...) and @handles from URLs in text."""
+    if not text:
+        return [], []
+    unescaped = html.unescape(text)
+    channel_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for match in _YOUTUBE_CHANNEL_ID_IN_TEXT_RE.finditer(unescaped):
+        cid = match.group(1)
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            channel_ids.append(cid)
+
+    handles: list[str] = []
+    seen_handles: set[str] = set()
+    for match in _YOUTUBE_HANDLE_IN_TEXT_RE.finditer(unescaped):
+        handle = match.group(1)
+        key = handle.lower()
+        if key not in seen_handles:
+            seen_handles.add(key)
+            handles.append(handle)
+    return channel_ids, handles
 
 
 def parse_youtube_rss_xml(

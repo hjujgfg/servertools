@@ -135,6 +135,12 @@ class VideoSyncRequest(BaseModel):
         le=200,
         description="Optional per-run LLM craft-judgement cap (still bounded by daily limit)",
     )
+    max_search_probes: int | None = Field(
+        default=None,
+        ge=0,
+        le=50,
+        description="Optional cap on rotating YouTube search.list probes (100 quota units each)",
+    )
 
 
 class VideoSyncResponse(BaseModel):
@@ -142,6 +148,8 @@ class VideoSyncResponse(BaseModel):
     started_at: str
     finished_at: str
     sources_polled: int
+    search_probes_run: int = 0
+    hops_expanded: int = 0
     source_errors: list[str] = Field(default_factory=list)
     candidates_found: int
     new_candidates: int

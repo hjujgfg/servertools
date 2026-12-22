@@ -1,7 +1,8 @@
 import logging
+import random
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from servertools.core.exceptions import DomainError, NotFoundError, UpstreamError
 from servertools.core.llm import LLMClient
@@ -11,9 +12,13 @@ from servertools.domains.videos.clients import (
     RedditDiscoveryProtocol,
     YouTubeClient,
     YouTubeRssDiscoveryClient,
+    YouTubeVideoMeta,
     extract_video_id,
+    extract_youtube_channel_refs_from_text,
+    extract_youtube_video_ids_from_text,
 )
 from servertools.domains.videos.repository import (
+    DiscoveryHopRecord,
     DiscoverySourceRecord,
     FeedQuery,
     VideoChannelRecord,
@@ -24,6 +29,7 @@ from servertools.domains.videos.repository import (
     VideoWithContext,
 )
 from servertools.domains.videos.scoring import (
+    CraftJudgement,
     Stage1Candidate,
     check_hard_prefilters,
     compute_stage1_metrics,
@@ -35,7 +41,14 @@ logger = logging.getLogger("servertools.videos")
 
 _SLOP_REJECT_SCORE_FLOOR = 4.0
 _SLOP_FLAGGED_REJECT_SCORE_FLOOR = 5.0
+_HOP_MIN_CRAFT_SCORE = 7.5
+_DEFAULT_PICK_MIN_CRAFT_SCORE = 6.5
 _YT_BATCH_SIZE = 50
+_SEARCH_PROBE_QUOTA_COST = 100
+_SEARCH_RESERVE_QUOTA_UNITS = 50
+_SEARCH_LOOKBACK_DAYS = 90
+_MAX_HOPS_PER_SYNC = 25
+_MAX_FEATURED_CHANNELS_PER_HOP = 10
 
 
 @dataclass(frozen=True)
@@ -58,6 +71,8 @@ class SyncOutcome:
     videos_scored: int
     videos_rejected: int
     youtube_quota_used: int
+    search_probes_run: int = 0
+    hops_expanded: int = 0
     error: str | None = None
 
 
@@ -77,9 +92,12 @@ class VideoDiscoveryService:
         min_duration_seconds: int = 600,
         daily_quota_budget: int = 2500,
         daily_llm_limit: int = 25,
+        max_search_probes_per_sync: int = 10,
+        pick_cooldown_days: int = 7,
         slop_auto_block_threshold: int = 2,
         love_auto_trust_threshold: int = 2,
         clock: Callable[[], datetime] | None = None,
+        rng: random.Random | None = None,
     ) -> None:
         self._repo = repository
         self._youtube = youtube_client
@@ -93,9 +111,12 @@ class VideoDiscoveryService:
         self._min_duration_seconds = max(0, min_duration_seconds)
         self._daily_quota_budget = max(0, daily_quota_budget)
         self._daily_llm_limit = max(0, daily_llm_limit)
+        self._max_search_probes_per_sync = max(0, max_search_probes_per_sync)
+        self._pick_cooldown_days = max(0, pick_cooldown_days)
         self._slop_auto_block_threshold = max(1, slop_auto_block_threshold)
         self._love_auto_trust_threshold = max(1, love_auto_trust_threshold)
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._rng = rng or random.Random()
 
     async def inspect_video(
         self,
@@ -185,6 +206,7 @@ class VideoDiscoveryService:
             )
         )
         self._repo.recompute_channel_avg_craft_score(channel_record.channel_id)
+        self._enqueue_hops_from_video(yt_video, judgement, now=now)
 
         stored = self._repo.get_video(video_id)
         if stored is None:
@@ -193,6 +215,89 @@ class VideoDiscoveryService:
 
     def get_feed(self, query: FeedQuery) -> tuple[list[VideoWithContext], int]:
         return self._repo.list_feed(query)
+
+    def get_gems(
+        self,
+        *,
+        topic: str | None = None,
+        languages: tuple[str, ...] = (),
+        length_bucket: str | None = None,
+        experience_mode: str | None = None,
+        min_craft_score: float = 7.5,
+        min_breakout_ratio: float = 3.0,
+        max_subscribers: int | None = 250_000,
+        unwatched_only: bool = True,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[VideoWithContext], int]:
+        return self._repo.list_feed(
+            FeedQuery(
+                topic=topic,
+                languages=languages,
+                length_bucket=length_bucket,
+                experience_mode=experience_mode,
+                min_craft_score=min_craft_score,
+                min_breakout_ratio=min_breakout_ratio,
+                max_subscribers=max_subscribers,
+                unwatched_only=unwatched_only,
+                unknown_channels_only=True,
+                order_by="breakout",
+                limit=limit,
+                offset=offset,
+            )
+        )
+
+    def pick_video(
+        self,
+        *,
+        topic: str | None = None,
+        languages: tuple[str, ...] = (),
+        length_bucket: str | None = None,
+        experience_mode: str | None = None,
+        min_craft_score: float | None = None,
+        unknown_channels_only: bool = False,
+    ) -> VideoWithContext:
+        now = self._clock()
+        avoid_since = (
+            now - timedelta(days=self._pick_cooldown_days)
+            if self._pick_cooldown_days > 0
+            else None
+        )
+        effective_min_score = (
+            min_craft_score if min_craft_score is not None else _DEFAULT_PICK_MIN_CRAFT_SCORE
+        )
+        base_query = FeedQuery(
+            topic=topic,
+            languages=languages,
+            length_bucket=length_bucket,
+            experience_mode=experience_mode,
+            min_craft_score=effective_min_score,
+            unwatched_only=True,
+            unknown_channels_only=unknown_channels_only,
+        )
+        candidates = self._repo.list_pick_candidates(
+            base_query, avoid_picked_since=avoid_since, pool_limit=5
+        )
+        if not candidates and min_craft_score is None:
+            fallback_query = FeedQuery(
+                topic=topic,
+                languages=languages,
+                length_bucket=length_bucket,
+                experience_mode=experience_mode,
+                min_craft_score=None,
+                unwatched_only=True,
+                unknown_channels_only=unknown_channels_only,
+            )
+            candidates = self._repo.list_pick_candidates(
+                fallback_query, avoid_picked_since=avoid_since, pool_limit=5
+            )
+        if not candidates:
+            raise NotFoundError("No matching unwatched video available for pick")
+
+        weights = [max(0.5, (item.video.craft_score or 5.0) - 4.0) for item in candidates]
+        chosen = self._rng.choices(candidates, weights=weights, k=1)[0]
+        self._repo.record_pick(chosen.video.video_id, picked_at=now)
+        return chosen
 
     def record_feedback(
         self,
@@ -206,12 +311,13 @@ class VideoDiscoveryService:
         if existing is None:
             raise NotFoundError(f"Video '{clean_id}' not found")
 
+        now = self._clock()
         clean_note = note.strip() or None if note is not None else None
         fb_record = self._repo.set_feedback(
             video_id=clean_id,
             state=state,
             note=clean_note,
-            updated_at=self._clock(),
+            updated_at=now,
         )
 
         channel_id = existing.channel.channel_id
@@ -224,11 +330,20 @@ class VideoDiscoveryService:
                 self._repo.update_channel_trust_state(channel_id, "blocked")
                 trust_state = "blocked"
                 auto_blocked = True
-        elif state == "loved" and trust_state == "discovered":
-            loved_count = self._repo.count_channel_feedback(channel_id, "loved")
-            if loved_count >= self._love_auto_trust_threshold:
-                self._repo.update_channel_trust_state(channel_id, "trusted")
-                trust_state = "trusted"
+        elif state == "loved":
+            # Enqueue the creator's featured channels for 2-hop graph expansion on next sync
+            self._repo.enqueue_hop(
+                kind="featured_channel",
+                value=channel_id,
+                discovered_via="featured_hop",
+                source_video_id=clean_id,
+                created_at=now,
+            )
+            if trust_state == "discovered":
+                loved_count = self._repo.count_channel_feedback(channel_id, "loved")
+                if loved_count >= self._love_auto_trust_threshold:
+                    self._repo.update_channel_trust_state(channel_id, "trusted")
+                    trust_state = "trusted"
 
         return FeedbackOutcome(
             record=fb_record,
@@ -263,6 +378,7 @@ class VideoDiscoveryService:
         *,
         max_quota_units: int | None = None,
         max_llm_judgements: int | None = None,
+        max_search_probes: int | None = None,
         seed_defaults_if_empty: bool = True,
     ) -> SyncOutcome:
         started_at = self._clock()
@@ -279,9 +395,17 @@ class VideoDiscoveryService:
         if max_llm_judgements is not None:
             llm_budget = min(llm_budget, max(0, max_llm_judgements))
 
+        search_probe_cap = (
+            max(0, max_search_probes)
+            if max_search_probes is not None
+            else self._max_search_probes_per_sync
+        )
+
         run_id = self._repo.start_discovery_run(started_at)
         source_errors: list[str] = []
         sources_polled = 0
+        search_probes_run = 0
+        hops_expanded = 0
         candidates_found = 0
         new_candidates_count = 0
         stage1_passed_count = 0
@@ -296,9 +420,11 @@ class VideoDiscoveryService:
             sources = self._repo.list_sources(enabled_only=True)
             seed_channel_ids = {s.value for s in sources if s.kind == "seed_channel"}
 
-            # 1. Poll zero-quota discovery sources (Reddit, HN, Seed RSS)
+            # 1a. Poll zero-quota discovery sources (Reddit, HN, Seed RSS)
             discovered_by_id: dict[str, DiscoveredCandidate] = {}
             for src in sources:
+                if src.kind == "search_query":
+                    continue
                 polled_candidates, err = await self._poll_source(src)
                 if err is not None:
                     source_errors.append(err)
@@ -309,8 +435,60 @@ class VideoDiscoveryService:
                     if cand.video_id not in discovered_by_id:
                         discovered_by_id[cand.video_id] = cand
 
+            # 1b. Expand queued 2-hop human recommendation graph (descriptions, comments, featured)
+            pending_hops = self._repo.list_pending_hops(limit=_MAX_HOPS_PER_SYNC)
+            for hop in pending_hops:
+                hop_candidates, hop_quota, hop_err = await self._expand_hop(
+                    hop, remaining_quota=max(0, quota_budget - quota_used)
+                )
+                quota_used += hop_quota
+                if hop_err is not None:
+                    source_errors.append(hop_err)
+                    continue
+                if hop_quota == 0 and hop.kind in {"handle", "featured_channel"}:
+                    # Deferred until quota is available
+                    continue
+                hops_expanded += 1
+                self._repo.mark_hop_processed(hop.id, processed_at=self._clock())
+                for cand in hop_candidates:
+                    if cand.video_id not in discovered_by_id:
+                        discovered_by_id[cand.video_id] = cand
+
+            # 1c. Rotating surgical search.list probes (100 units each, keeping Stage 1/2 headroom)
+            affordable_probes = max(
+                0,
+                (quota_budget - quota_used - _SEARCH_RESERVE_QUOTA_UNITS)
+                // _SEARCH_PROBE_QUOTA_COST,
+            )
+            probes_to_run = min(search_probe_cap, affordable_probes)
+            if probes_to_run > 0:
+                search_sources = self._repo.list_sources_for_rotation(
+                    kind="search_query", limit=probes_to_run
+                )
+                published_after = started_at - timedelta(days=_SEARCH_LOOKBACK_DAYS)
+                for src in search_sources:
+                    if quota_budget - quota_used < _SEARCH_PROBE_QUOTA_COST:
+                        break
+                    try:
+                        probe_cands = await self._youtube.search_videos(
+                            src.value,
+                            video_duration="long",
+                            published_after=published_after,
+                            max_results=50,
+                        )
+                        quota_used += _SEARCH_PROBE_QUOTA_COST
+                        search_probes_run += 1
+                        sources_polled += 1
+                        self._repo.mark_source_polled(src.id, self._clock())
+                        for cand in probe_cands:
+                            if cand.video_id not in discovered_by_id:
+                                discovered_by_id[cand.video_id] = cand
+                    except UpstreamError as exc:
+                        logger.warning("Search probe %r failed: %s", src.value, exc.message)
+                        source_errors.append(f"search_query:{src.value}: {exc.message}")
+
             candidates_found = len(discovered_by_id)
-            if not discovered_by_id or quota_budget == 0:
+            if not discovered_by_id or quota_used >= quota_budget:
                 finished_at = self._clock()
                 error_summary = "; ".join(source_errors) if source_errors else None
                 self._repo.finish_discovery_run(
@@ -318,7 +496,7 @@ class VideoDiscoveryService:
                     finished_at=finished_at,
                     candidates_found=candidates_found,
                     videos_scored=0,
-                    youtube_quota_used=0,
+                    youtube_quota_used=quota_used,
                     error=error_summary,
                 )
                 return SyncOutcome(
@@ -332,7 +510,9 @@ class VideoDiscoveryService:
                     stage1_passed=0,
                     videos_scored=0,
                     videos_rejected=0,
-                    youtube_quota_used=0,
+                    youtube_quota_used=quota_used,
+                    search_probes_run=search_probes_run,
+                    hops_expanded=hops_expanded,
                     error=error_summary,
                 )
 
@@ -351,7 +531,7 @@ class VideoDiscoveryService:
                     finished_at=finished_at,
                     candidates_found=candidates_found,
                     videos_scored=0,
-                    youtube_quota_used=0,
+                    youtube_quota_used=quota_used,
                     error=error_summary,
                 )
                 return SyncOutcome(
@@ -365,7 +545,9 @@ class VideoDiscoveryService:
                     stage1_passed=0,
                     videos_scored=0,
                     videos_rejected=0,
-                    youtube_quota_used=0,
+                    youtube_quota_used=quota_used,
+                    search_probes_run=search_probes_run,
+                    hops_expanded=hops_expanded,
                     error=error_summary,
                 )
 
@@ -543,6 +725,7 @@ class VideoDiscoveryService:
                     )
                 )
                 self._repo.recompute_channel_avg_craft_score(yt_video.channel_id)
+                self._enqueue_hops_from_video(yt_video, judgement, now=scored_now)
 
             finished_at = self._clock()
             error_summary = "; ".join(source_errors) if source_errors else None
@@ -566,6 +749,8 @@ class VideoDiscoveryService:
                 videos_scored=videos_scored,
                 videos_rejected=videos_rejected,
                 youtube_quota_used=quota_used,
+                search_probes_run=search_probes_run,
+                hops_expanded=hops_expanded,
                 error=error_summary,
             )
         except Exception as exc:
@@ -578,6 +763,153 @@ class VideoDiscoveryService:
                 error=str(exc),
             )
             raise
+
+    def _enqueue_hops_from_video(
+        self,
+        video: YouTubeVideoMeta,
+        judgement: CraftJudgement,
+        *,
+        now: datetime,
+    ) -> None:
+        """Enqueue 2-hop description and comment-recommended links for high-craft videos."""
+        if judgement.craft_score < _HOP_MIN_CRAFT_SCORE or judgement.slop_flags:
+            return
+
+        for ref_vid in extract_youtube_video_ids_from_text(video.description)[:5]:
+            if ref_vid != video.video_id:
+                self._repo.enqueue_hop(
+                    kind="video_id",
+                    value=ref_vid,
+                    discovered_via="description_hop",
+                    source_video_id=video.video_id,
+                    created_at=now,
+                )
+
+        desc_cids, desc_handles = extract_youtube_channel_refs_from_text(video.description)
+        for cid in desc_cids[:5]:
+            if cid != video.channel_id:
+                self._repo.enqueue_hop(
+                    kind="channel_id",
+                    value=cid,
+                    discovered_via="description_hop",
+                    source_video_id=video.video_id,
+                    created_at=now,
+                )
+        for handle in desc_handles[:5]:
+            self._repo.enqueue_hop(
+                kind="handle",
+                value=handle,
+                discovered_via="description_hop",
+                source_video_id=video.video_id,
+                created_at=now,
+            )
+
+        for rec in judgement.recommended_channels[:3]:
+            clean = rec.strip()
+            if not clean:
+                continue
+            if clean.startswith("UC") and len(clean) >= 20 and " " not in clean:
+                if clean != video.channel_id:
+                    self._repo.enqueue_hop(
+                        kind="channel_id",
+                        value=clean,
+                        discovered_via="comment_hop",
+                        source_video_id=video.video_id,
+                        created_at=now,
+                    )
+            else:
+                normalized_handle = clean.lstrip("@").replace(" ", "")
+                if normalized_handle:
+                    self._repo.enqueue_hop(
+                        kind="handle",
+                        value=f"@{normalized_handle}",
+                        discovered_via="comment_hop",
+                        source_video_id=video.video_id,
+                        created_at=now,
+                    )
+
+    async def _expand_hop(
+        self,
+        hop: DiscoveryHopRecord,
+        *,
+        remaining_quota: int,
+    ) -> tuple[list[DiscoveredCandidate], int, str | None]:
+        try:
+            if hop.kind == "video_id":
+                return (
+                    [
+                        DiscoveredCandidate(
+                            video_id=hop.value,
+                            discovered_via=hop.discovered_via,
+                        )
+                    ],
+                    0,
+                    None,
+                )
+
+            if hop.kind == "channel_id":
+                if self._rss is None:
+                    return [], 0, None
+                cands = await self._rss.fetch_channel_videos(hop.value)
+                return (
+                    [
+                        DiscoveredCandidate(
+                            video_id=c.video_id,
+                            discovered_via=hop.discovered_via,
+                            title_hint=c.title_hint,
+                        )
+                        for c in cands
+                    ],
+                    0,
+                    None,
+                )
+
+            if hop.kind == "handle":
+                if remaining_quota < 1:
+                    return [], 0, None
+                resolved_cid = await self._youtube.resolve_channel_handle(hop.value)
+                if not resolved_cid or self._rss is None:
+                    return [], 1, None
+                cands = await self._rss.fetch_channel_videos(resolved_cid)
+                return (
+                    [
+                        DiscoveredCandidate(
+                            video_id=c.video_id,
+                            discovered_via=hop.discovered_via,
+                            title_hint=c.title_hint,
+                        )
+                        for c in cands
+                    ],
+                    1,
+                    None,
+                )
+
+            if hop.kind == "featured_channel":
+                if remaining_quota < 1:
+                    return [], 0, None
+                featured_cids = await self._youtube.get_featured_channels(hop.value)
+                if not featured_cids or self._rss is None:
+                    return [], 1, None
+                collected: list[DiscoveredCandidate] = []
+                for cid in featured_cids[:_MAX_FEATURED_CHANNELS_PER_HOP]:
+                    try:
+                        cands = await self._rss.fetch_channel_videos(cid)
+                        for c in cands:
+                            collected.append(
+                                DiscoveredCandidate(
+                                    video_id=c.video_id,
+                                    discovered_via=hop.discovered_via,
+                                    title_hint=c.title_hint,
+                                )
+                            )
+                    except UpstreamError as exc:
+                        logger.warning("Featured channel RSS %s failed: %s", cid, exc.message)
+                return collected, 1, None
+
+            return [], 0, None
+        except UpstreamError as exc:
+            logger.warning("2-hop expansion %s:%s failed: %s", hop.kind, hop.value, exc.message)
+            return [], 0, f"hop:{hop.kind}:{hop.value}: {exc.message}"
 
     async def _poll_source(
         self, source: DiscoverySourceRecord

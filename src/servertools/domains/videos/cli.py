@@ -32,6 +32,7 @@ async def execute_sync(
     *,
     max_quota_units: int | None = None,
     max_llm_judgements: int | None = None,
+    max_search_probes: int | None = None,
 ) -> SyncOutcome:
     repo = SqliteVideoRepository(settings.db_path)
     async with httpx.AsyncClient(timeout=20.0) as http_client:
@@ -52,10 +53,12 @@ async def execute_sync(
             min_duration_seconds=settings.videos_min_duration_seconds,
             daily_quota_budget=settings.videos_daily_quota_budget,
             daily_llm_limit=settings.videos_daily_llm_limit,
+            max_search_probes_per_sync=settings.videos_max_search_probes_per_sync,
         )
         return await service.sync(
             max_quota_units=max_quota_units,
             max_llm_judgements=max_llm_judgements,
+            max_search_probes=max_search_probes,
         )
 
 
@@ -76,6 +79,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional per-run LLM craft-judgement cap",
     )
+    parser.add_argument(
+        "--max-search-probes",
+        type=int,
+        default=None,
+        help="Optional per-run cap on rotating search.list probes (100 quota units each)",
+    )
     return parser
 
 
@@ -88,11 +97,14 @@ def run_sync(argv: Sequence[str] | None = None) -> None:
             settings,
             max_quota_units=args.max_quota,
             max_llm_judgements=args.max_llm,
+            max_search_probes=args.max_search_probes,
         )
     )
     summary = {
         "run_id": outcome.run_id,
         "sources_polled": outcome.sources_polled,
+        "search_probes_run": outcome.search_probes_run,
+        "hops_expanded": outcome.hops_expanded,
         "candidates_found": outcome.candidates_found,
         "new_candidates": outcome.new_candidates,
         "stage1_passed": outcome.stage1_passed,

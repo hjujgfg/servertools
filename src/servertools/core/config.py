@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     videos_daily_llm_limit: int = 25
     videos_min_duration_seconds: int = 600
     videos_preferred_languages: str = "en,ru"
+    videos_max_search_probes_per_sync: int = 10
     db_path: str = "data/servertools.db"
 
     @property

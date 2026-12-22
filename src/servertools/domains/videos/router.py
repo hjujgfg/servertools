@@ -72,7 +72,14 @@ async def get_video_service(
             min_duration_seconds=settings.videos_min_duration_seconds,
             daily_quota_budget=settings.videos_daily_quota_budget,
             daily_llm_limit=settings.videos_daily_llm_limit,
+            max_search_probes_per_sync=settings.videos_max_search_probes_per_sync,
         )
+
+
+def _parse_languages(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    return tuple(lang.strip().lower() for lang in raw.split(",") if lang.strip())
 
 
 def _to_video_response(item: VideoWithContext) -> VideoResponse:
@@ -206,15 +213,10 @@ def get_video_feed(
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> VideoFeedResponse:
-    languages = (
-        tuple(lang.strip().lower() for lang in language.split(",") if lang.strip())
-        if language
-        else ()
-    )
     items, total = service.get_feed(
         FeedQuery(
             topic=topic,
-            languages=languages,
+            languages=_parse_languages(language),
             length_bucket=length_bucket,
             experience_mode=experience_mode,
             min_craft_score=min_craft_score,
@@ -224,6 +226,113 @@ def get_video_feed(
             limit=limit,
             offset=offset,
         )
+    )
+    return VideoFeedResponse(
+        items=[_to_video_response(item) for item in items],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get(
+    "/pick",
+    response_model=VideoResponse,
+    response_model_exclude_none=True,
+)
+def pick_curated_video(
+    service: Annotated[VideoDiscoveryService, Depends(get_video_service)],
+    mode: Annotated[
+        ExperienceMode | None,
+        Query(description="Preferred experience mode (visual, listening, hybrid)"),
+    ] = None,
+    experience_mode: Annotated[
+        ExperienceMode | None,
+        Query(description="Alias for mode (visual, listening, hybrid)"),
+    ] = None,
+    length: Annotated[
+        LengthBucket | None,
+        Query(description="Preferred length bucket (bite, mealtime, deep_dive, feature)"),
+    ] = None,
+    length_bucket: Annotated[
+        LengthBucket | None,
+        Query(description="Alias for length (bite, mealtime, deep_dive, feature)"),
+    ] = None,
+    topic: Annotated[str | None, Query(description="Filter by normalized topic tag")] = None,
+    language: Annotated[
+        str | None,
+        Query(description="Comma-separated ISO 639-1 language codes (e.g. 'en' or 'en,ru')"),
+    ] = None,
+    min_craft_score: Annotated[
+        float | None,
+        Query(ge=0.0, le=10.0, description="Minimum LLM craft score"),
+    ] = None,
+    unknown_channels_only: Annotated[
+        bool,
+        Query(description="Only pick from newly discovered (non-seed/trusted) channels"),
+    ] = False,
+) -> VideoResponse:
+    picked = service.pick_video(
+        topic=topic,
+        languages=_parse_languages(language),
+        length_bucket=length or length_bucket,
+        experience_mode=mode or experience_mode,
+        min_craft_score=min_craft_score,
+        unknown_channels_only=unknown_channels_only,
+    )
+    return _to_video_response(picked)
+
+
+@router.get(
+    "/gems",
+    response_model=VideoFeedResponse,
+    response_model_exclude_none=True,
+)
+def get_hidden_gems(
+    service: Annotated[VideoDiscoveryService, Depends(get_video_service)],
+    topic: Annotated[str | None, Query(description="Filter by normalized topic tag")] = None,
+    language: Annotated[
+        str | None,
+        Query(description="Comma-separated ISO 639-1 language codes (e.g. 'en' or 'en,ru')"),
+    ] = None,
+    length_bucket: Annotated[
+        LengthBucket | None,
+        Query(description="Filter by length bucket (bite, mealtime, deep_dive, feature)"),
+    ] = None,
+    experience_mode: Annotated[
+        ExperienceMode | None,
+        Query(description="Filter by experience mode (visual, listening, hybrid)"),
+    ] = None,
+    min_craft_score: Annotated[
+        float,
+        Query(ge=0.0, le=10.0, description="Minimum craft score for hidden gems"),
+    ] = 7.5,
+    min_breakout_ratio: Annotated[
+        float,
+        Query(ge=0.0, description="Minimum views/subscribers breakout ratio"),
+    ] = 3.0,
+    max_subscribers: Annotated[
+        int | None,
+        Query(ge=0, description="Maximum channel subscriber count (smaller channels)"),
+    ] = 250_000,
+    unwatched_only: Annotated[
+        bool,
+        Query(description="Exclude watched, loved, slop, and dismissed videos"),
+    ] = True,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> VideoFeedResponse:
+    items, total = service.get_gems(
+        topic=topic,
+        languages=_parse_languages(language),
+        length_bucket=length_bucket,
+        experience_mode=experience_mode,
+        min_craft_score=min_craft_score,
+        min_breakout_ratio=min_breakout_ratio,
+        max_subscribers=max_subscribers,
+        unwatched_only=unwatched_only,
+        limit=limit,
+        offset=offset,
     )
     return VideoFeedResponse(
         items=[_to_video_response(item) for item in items],
@@ -284,12 +393,15 @@ async def trigger_video_sync(
     outcome = await service.sync(
         max_quota_units=req.max_quota_units,
         max_llm_judgements=req.max_llm_judgements,
+        max_search_probes=req.max_search_probes,
     )
     return VideoSyncResponse(
         run_id=outcome.run_id,
         started_at=outcome.started_at.isoformat(),
         finished_at=outcome.finished_at.isoformat(),
         sources_polled=outcome.sources_polled,
+        search_probes_run=outcome.search_probes_run,
+        hops_expanded=outcome.hops_expanded,
         source_errors=list(outcome.source_errors),
         candidates_found=outcome.candidates_found,
         new_candidates=outcome.new_candidates,

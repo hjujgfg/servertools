@@ -384,9 +384,11 @@ def test_cli_run_sync_prints_json_summary(monkeypatch, capsys) -> None:
         *,
         max_quota_units: int | None = None,
         max_llm_judgements: int | None = None,
+        max_search_probes: int | None = None,
     ) -> SyncOutcome:
         captured["max_quota_units"] = max_quota_units
         captured["max_llm_judgements"] = max_llm_judgements
+        captured["max_search_probes"] = max_search_probes
         return SyncOutcome(
             run_id=7,
             started_at=now,
@@ -398,13 +400,21 @@ def test_cli_run_sync_prints_json_summary(monkeypatch, capsys) -> None:
             stage1_passed=3,
             videos_scored=2,
             videos_rejected=2,
-            youtube_quota_used=4,
+            youtube_quota_used=104,
+            search_probes_run=1,
+            hops_expanded=2,
         )
 
     monkeypatch.setattr("servertools.domains.videos.cli.execute_sync", fake_execute_sync)
-    run_sync(["--max-quota", "500", "--max-llm", "10"])
+    run_sync(["--max-quota", "500", "--max-llm", "10", "--max-search-probes", "2"])
 
     out = json.loads(capsys.readouterr().out)
     assert out["run_id"] == 7
     assert out["videos_scored"] == 2
-    assert captured == {"max_quota_units": 500, "max_llm_judgements": 10}
+    assert out["search_probes_run"] == 1
+    assert out["hops_expanded"] == 2
+    assert captured == {
+        "max_quota_units": 500,
+        "max_llm_judgements": 10,
+        "max_search_probes": 2,
+    }

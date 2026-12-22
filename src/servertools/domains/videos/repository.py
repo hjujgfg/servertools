@@ -83,6 +83,27 @@ CREATE TABLE IF NOT EXISTS discovery_runs (
     youtube_quota_used INTEGER DEFAULT 0,
     error TEXT
 );
+
+CREATE TABLE IF NOT EXISTS discovery_hops (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    source_video_id TEXT,
+    discovered_via TEXT NOT NULL,
+    processed_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(kind, value COLLATE NOCASE)
+);
+CREATE INDEX IF NOT EXISTS idx_discovery_hops_pending
+    ON discovery_hops(processed_at, id ASC);
+
+CREATE TABLE IF NOT EXISTS video_picks (
+    video_id TEXT PRIMARY KEY REFERENCES videos(video_id),
+    picked_at TEXT NOT NULL,
+    pick_count INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_video_picks_picked_at
+    ON video_picks(picked_at DESC);
 """
 
 DEFAULT_DISCOVERY_SOURCES: tuple[tuple[str, str], ...] = (
@@ -98,6 +119,11 @@ DEFAULT_DISCOVERY_SOURCES: tuple[tuple[str, str], ...] = (
     ("seed_channel", "UCODHrzPMGbNv67e84WDZhQQ"),  # fern
     ("seed_channel", "UCNXvmGafmrtJ7VPSqjRRbwg"),  # Scary Interesting
     ("seed_channel", "UCCsREoj8rSRkEvxWqxr74rQ"),  # Cybernews
+    ("search_query", "cybersecurity documentary investigation"),
+    ("search_query", "engineering disaster deep dive"),
+    ("search_query", "internet mystery documentary"),
+    ("search_query", "obscure history documentary"),
+    ("search_query", "документальное расследование"),
 )
 
 
@@ -180,6 +206,17 @@ class DiscoveryRunRecord:
 
 
 @dataclass(frozen=True)
+class DiscoveryHopRecord:
+    id: int
+    kind: str
+    value: str
+    source_video_id: str | None
+    discovered_via: str
+    processed_at: datetime | None
+    created_at: datetime
+
+
+@dataclass(frozen=True)
 class FeedQuery:
     topic: str | None = None
     languages: tuple[str, ...] = ()
@@ -187,8 +224,10 @@ class FeedQuery:
     experience_mode: str | None = None
     min_craft_score: float | None = None
     min_breakout_ratio: float | None = None
+    max_subscribers: int | None = None
     unwatched_only: bool = True
     unknown_channels_only: bool = False
+    order_by: str = "craft"
     limit: int = 20
     offset: int = 0
 
@@ -222,6 +261,16 @@ class VideoRepository(Protocol):
 
     def list_feed(self, query: FeedQuery) -> tuple[list[VideoWithContext], int]: ...
 
+    def list_pick_candidates(
+        self,
+        query: FeedQuery,
+        *,
+        avoid_picked_since: datetime | None = None,
+        pool_limit: int = 10,
+    ) -> list[VideoWithContext]: ...
+
+    def record_pick(self, video_id: str, *, picked_at: datetime) -> None: ...
+
     def set_feedback(
         self,
         *,
@@ -239,6 +288,10 @@ class VideoRepository(Protocol):
 
     def list_sources(self, *, enabled_only: bool = False) -> list[DiscoverySourceRecord]: ...
 
+    def list_sources_for_rotation(
+        self, *, kind: str, limit: int
+    ) -> list[DiscoverySourceRecord]: ...
+
     def add_source(
         self, *, kind: str, value: str, enabled: bool = True
     ) -> tuple[DiscoverySourceRecord, bool]: ...
@@ -246,6 +299,20 @@ class VideoRepository(Protocol):
     def delete_source(self, source_id: int) -> bool: ...
 
     def mark_source_polled(self, source_id: int, polled_at: datetime) -> None: ...
+
+    def enqueue_hop(
+        self,
+        *,
+        kind: str,
+        value: str,
+        discovered_via: str,
+        source_video_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> bool: ...
+
+    def list_pending_hops(self, *, limit: int = 25) -> list[DiscoveryHopRecord]: ...
+
+    def mark_hop_processed(self, hop_id: int, *, processed_at: datetime) -> None: ...
 
     def start_discovery_run(self, started_at: datetime) -> int: ...
 
@@ -640,7 +707,8 @@ class SqliteVideoRepository:
             ).fetchone()
         return _row_to_video_with_context(row) if row is not None else None
 
-    def list_feed(self, query: FeedQuery) -> tuple[list[VideoWithContext], int]:
+    @staticmethod
+    def _build_feed_where(query: FeedQuery) -> tuple[str, list[object]]:
         where_clauses = ["v.status = 'scored'", "c.trust_state != 'blocked'"]
         params: list[object] = []
 
@@ -674,6 +742,12 @@ class SqliteVideoRepository:
             where_clauses.append("v.breakout_ratio >= ?")
             params.append(query.min_breakout_ratio)
 
+        if query.max_subscribers is not None:
+            where_clauses.append(
+                "(c.subscriber_count IS NULL OR c.subscriber_count <= ?)"
+            )
+            params.append(query.max_subscribers)
+
         if query.unwatched_only:
             where_clauses.append(
                 "(f.state IS NULL OR f.state NOT IN ('watched', 'loved', 'slop', 'dismissed'))"
@@ -682,7 +756,19 @@ class SqliteVideoRepository:
         if query.unknown_channels_only:
             where_clauses.append("c.trust_state = 'discovered'")
 
-        where_sql = " AND ".join(where_clauses)
+        return " AND ".join(where_clauses), params
+
+    def list_feed(self, query: FeedQuery) -> tuple[list[VideoWithContext], int]:
+        where_sql, params = self._build_feed_where(query)
+        order_sql = (
+            "COALESCE(v.breakout_ratio, 0.0) DESC, "
+            "COALESCE(v.craft_score, -1.0) DESC, v.published_at DESC"
+            if query.order_by == "breakout"
+            else (
+                "COALESCE(v.craft_score, -1.0) DESC, "
+                "COALESCE(v.breakout_ratio, 0.0) DESC, v.published_at DESC"
+            )
+        )
 
         with sqlite_connection(self._db_path) as conn:
             total_row = conn.execute(
@@ -701,16 +787,73 @@ class SqliteVideoRepository:
                 f"""
                 {_VIDEO_CONTEXT_SELECT}
                 WHERE {where_sql}
-                ORDER BY
-                    COALESCE(v.craft_score, -1.0) DESC,
-                    COALESCE(v.breakout_ratio, 0.0) DESC,
-                    v.published_at DESC
+                ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
                 """,
                 [*params, query.limit, query.offset],
             ).fetchall()
 
         return [_row_to_video_with_context(row) for row in rows], total
+
+    def list_pick_candidates(
+        self,
+        query: FeedQuery,
+        *,
+        avoid_picked_since: datetime | None = None,
+        pool_limit: int = 10,
+    ) -> list[VideoWithContext]:
+        where_sql, params = self._build_feed_where(query)
+        cutoff_iso = _to_utc_iso(avoid_picked_since)
+
+        with sqlite_connection(self._db_path) as conn:
+            if cutoff_iso is not None:
+                fresh_rows = conn.execute(
+                    f"""
+                    {_VIDEO_CONTEXT_SELECT}
+                    LEFT JOIN video_picks p ON p.video_id = v.video_id
+                    WHERE {where_sql}
+                      AND (p.picked_at IS NULL OR p.picked_at < ?)
+                    ORDER BY
+                        CASE WHEN p.picked_at IS NULL THEN 0 ELSE 1 END ASC,
+                        COALESCE(v.craft_score, -1.0) DESC,
+                        COALESCE(v.breakout_ratio, 0.0) DESC,
+                        v.published_at DESC
+                    LIMIT ?
+                    """,
+                    [*params, cutoff_iso, pool_limit],
+                ).fetchall()
+                if fresh_rows:
+                    return [_row_to_video_with_context(row) for row in fresh_rows]
+
+            rows = conn.execute(
+                f"""
+                {_VIDEO_CONTEXT_SELECT}
+                LEFT JOIN video_picks p ON p.video_id = v.video_id
+                WHERE {where_sql}
+                ORDER BY
+                    COALESCE(p.picked_at, '') ASC,
+                    COALESCE(v.craft_score, -1.0) DESC,
+                    COALESCE(v.breakout_ratio, 0.0) DESC
+                LIMIT ?
+                """,
+                [*params, pool_limit],
+            ).fetchall()
+
+        return [_row_to_video_with_context(row) for row in rows]
+
+    def record_pick(self, video_id: str, *, picked_at: datetime) -> None:
+        picked_iso = _to_utc_iso(picked_at)
+        with sqlite_connection(self._db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO video_picks (video_id, picked_at, pick_count)
+                VALUES (?, ?, 1)
+                ON CONFLICT(video_id) DO UPDATE SET
+                    picked_at = excluded.picked_at,
+                    pick_count = video_picks.pick_count + 1
+                """,
+                (video_id, picked_iso),
+            )
 
     def set_feedback(
         self,
@@ -977,6 +1120,75 @@ class SqliteVideoRepository:
             last_run=_row_to_run(last_run_row) if last_run_row is not None else None,
         )
 
+    def list_sources_for_rotation(
+        self, *, kind: str, limit: int
+    ) -> list[DiscoverySourceRecord]:
+        if limit <= 0:
+            return []
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, kind, value, enabled, last_polled_at
+                FROM discovery_sources
+                WHERE kind = ? AND enabled = 1
+                ORDER BY
+                    CASE WHEN last_polled_at IS NULL THEN 0 ELSE 1 END ASC,
+                    last_polled_at ASC,
+                    id ASC
+                LIMIT ?
+                """,
+                (kind, limit),
+            ).fetchall()
+        return [_row_to_source(row) for row in rows]
+
+    def enqueue_hop(
+        self,
+        *,
+        kind: str,
+        value: str,
+        discovered_via: str,
+        source_video_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> bool:
+        clean_val = value.strip()
+        if not clean_val:
+            return False
+        created_iso = _to_utc_iso(created_at or datetime.now(UTC))
+        with sqlite_connection(self._db_path) as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO discovery_hops (
+                    kind, value, source_video_id, discovered_via, created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (kind, clean_val, source_video_id, discovered_via, created_iso),
+            )
+        return cur.rowcount > 0
+
+    def list_pending_hops(self, *, limit: int = 25) -> list[DiscoveryHopRecord]:
+        if limit <= 0:
+            return []
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, kind, value, source_video_id, discovered_via, processed_at, created_at
+                FROM discovery_hops
+                WHERE processed_at IS NULL
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [_row_to_hop(row) for row in rows]
+
+    def mark_hop_processed(self, hop_id: int, *, processed_at: datetime) -> None:
+        with sqlite_connection(self._db_path) as conn:
+            conn.execute(
+                "UPDATE discovery_hops SET processed_at = ? WHERE id = ?",
+                (_to_utc_iso(processed_at), hop_id),
+            )
+
 
 def _row_to_source(row: sqlite3.Row) -> DiscoverySourceRecord:
     return DiscoverySourceRecord(
@@ -997,4 +1209,18 @@ def _row_to_run(row: sqlite3.Row) -> DiscoveryRunRecord:
         videos_scored=int(row["videos_scored"] or 0),
         youtube_quota_used=int(row["youtube_quota_used"] or 0),
         error=str(row["error"]) if row["error"] is not None else None,
+    )
+
+
+def _row_to_hop(row: sqlite3.Row) -> DiscoveryHopRecord:
+    return DiscoveryHopRecord(
+        id=int(row["id"]),
+        kind=str(row["kind"]),
+        value=str(row["value"]),
+        source_video_id=(
+            str(row["source_video_id"]) if row["source_video_id"] is not None else None
+        ),
+        discovered_via=str(row["discovered_via"]),
+        processed_at=_parse_utc_iso(row["processed_at"]),
+        created_at=_parse_utc_iso(str(row["created_at"])) or datetime.now(UTC),
     )

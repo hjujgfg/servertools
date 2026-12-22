@@ -60,7 +60,8 @@ Return ONLY a single valid JSON object (no markdown fences, no commentary) with 
   "why_notable": "Concise rationale citing concrete signals (ratios, sources, comments).",
   "language": "en",
   "topics": ["cybersecurity", "state-sponsored-hacks"],
-  "experience_mode": "visual"
+  "experience_mode": "visual",
+  "recommended_channels": []
 }
 
 Field rules:
@@ -77,6 +78,9 @@ language (note if comments indicate an auto-dubbed mismatch).
 "engineering-disaster", "history", "science", "true-crime", "geopolitics", "media-essay").
 - experience_mode: exactly one of "visual" (relies on 3D animations, maps, diagrams, editing), \
 "listening" (works great audio-only while walking/cooking), or "hybrid" (good either way).
+- recommended_channels: optional array of up to 3 YouTube channel handles (e.g. "@LEMMiNO") or \
+distinct channel names explicitly recommended by viewers in comments ("if you liked this, check \
+out..."). Use [] if none are mentioned.
 """
 
 
@@ -108,6 +112,7 @@ class CraftJudgement:
     language: str | None
     topics: tuple[str, ...]
     experience_mode: str
+    recommended_channels: tuple[str, ...] = ()
 
 
 def classify_length_bucket(duration_seconds: int) -> str:
@@ -387,6 +392,21 @@ def parse_craft_judgement(
         fallback_language
     )
 
+    raw_recs = data.get("recommended_channels")
+    recommended_channels: list[str] = []
+    if isinstance(raw_recs, list):
+        seen_recs: set[str] = set()
+        for item in raw_recs:
+            clean = str(item or "").strip().strip("\"'")
+            if not clean:
+                continue
+            key = clean.lower()
+            if key not in seen_recs:
+                seen_recs.add(key)
+                recommended_channels.append(clean)
+            if len(recommended_channels) >= 3:
+                break
+
     return CraftJudgement(
         craft_score=craft_score,
         slop_flags=tuple(slop_flags),
@@ -395,6 +415,7 @@ def parse_craft_judgement(
         language=language,
         topics=tuple(topics),
         experience_mode=raw_mode,
+        recommended_channels=tuple(recommended_channels),
     )
 
 

@@ -1,6 +1,6 @@
 import asyncio
 import random
-from datetime import date
+from datetime import UTC, date, datetime
 
 import httpx
 import pytest
@@ -11,6 +11,7 @@ from servertools.core.exceptions import DomainError, NotFoundError, UpstreamErro
 from servertools.domains.music.client import (
     ArtistInfo,
     LastFmClient,
+    RecentTrack,
     SimilarArtist,
     TrackInfo,
     clean_lastfm_bio,
@@ -27,11 +28,13 @@ class FakeMusicClient:
         info: dict[str, ArtistInfo],
         tracks: dict[str, list[TrackInfo]],
         user_top: dict[tuple[str, str], list[str]] | None = None,
+        user_recent: dict[str, list[RecentTrack]] | None = None,
     ) -> None:
         self._similar = similar
         self._info = info
         self._tracks = tracks
         self._user_top = user_top or {}
+        self._user_recent = user_recent or {}
         self.user_top_calls: list[tuple[str, str]] = []
 
     async def get_similar_artists(self, artist: str, limit: int = 25) -> list[SimilarArtist]:
@@ -51,9 +54,15 @@ class FakeMusicClient:
         self.user_top_calls.append((username, period))
         return self._user_top.get((username, period), [])[:limit]
 
+    async def get_user_recent_tracks(
+        self, username: str, limit: int = 20
+    ) -> list[RecentTrack]:
+        return self._user_recent.get(username, [])[:limit]
+
 
 def _make_fake_client(
     user_top: dict[tuple[str, str], list[str]] | None = None,
+    user_recent: dict[str, list[RecentTrack]] | None = None,
 ) -> FakeMusicClient:
     return FakeMusicClient(
         similar={
@@ -89,6 +98,7 @@ def _make_fake_client(
             ],
         },
         user_top=user_top,
+        user_recent=user_recent,
     )
 
 
@@ -296,3 +306,117 @@ def test_daily_endpoint() -> None:
     body2 = resp2.json()
     assert body2["artist"] == body1["artist"]
     assert len(body2["trace"]) == 3
+
+
+def test_lastfm_client_get_user_recent_tracks() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["method"] == "user.getrecenttracks"
+        assert request.url.params["user"] == "Xero21"
+        assert request.url.params["limit"] == "2"
+        return httpx.Response(
+            200,
+            json={
+                "recenttracks": {
+                    "track": [
+                        {
+                            "artist": {"#text": "Radiohead"},
+                            "name": "Weird Fishes/Arpeggi",
+                            "album": {"#text": "In Rainbows"},
+                            "url": "https://www.last.fm/music/Radiohead/_/Weird+Fishes",
+                            "@attr": {"nowplaying": "true"},
+                        },
+                        {
+                            "artist": {"#text": "Portishead"},
+                            "name": "Glory Box",
+                            "album": {"#text": ""},
+                            "url": "https://www.last.fm/music/Portishead/_/Glory+Box",
+                            "date": {"uts": "1734880000", "#text": "22 Dec 2024, 15:06"},
+                        },
+                        {
+                            "artist": {"#text": "Extra"},
+                            "name": "Should Be Sliced",
+                            "date": {"uts": "1734879000"},
+                        },
+                    ]
+                }
+            },
+        )
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = LastFmClient(api_key="test-key", http_client=http)
+            tracks = await client.get_user_recent_tracks("Xero21", limit=2)
+            assert len(tracks) == 2
+            assert tracks[0] == RecentTrack(
+                artist="Radiohead",
+                track="Weird Fishes/Arpeggi",
+                album="In Rainbows",
+                url="https://www.last.fm/music/Radiohead/_/Weird+Fishes",
+                played_at=None,
+                now_playing=True,
+            )
+            assert tracks[1] == RecentTrack(
+                artist="Portishead",
+                track="Glory Box",
+                album=None,
+                url="https://www.last.fm/music/Portishead/_/Glory+Box",
+                played_at=datetime.fromtimestamp(1734880000, tz=UTC),
+                now_playing=False,
+            )
+
+    asyncio.run(run())
+
+
+def test_lastfm_recent_tracks_blank_username_raises_domain_error() -> None:
+    service = MusicRecommendationService(client=_make_fake_client())
+    with pytest.raises(DomainError, match="Username"):
+        asyncio.run(service.get_user_recent_tracks("   "))
+
+
+def test_lastfm_user_recent_endpoint() -> None:
+    app = create_app()
+    played = datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC)
+    fake_client = _make_fake_client(
+        user_recent={
+            "Xero21": [
+                RecentTrack(
+                    artist="Deftones",
+                    track="Digital Bath",
+                    album="White Pony",
+                    url="https://www.last.fm/music/Deftones/_/Digital+Bath",
+                    played_at=None,
+                    now_playing=True,
+                ),
+                RecentTrack(
+                    artist="Tool",
+                    track="Schism",
+                    album="Lateralus",
+                    played_at=played,
+                    now_playing=False,
+                ),
+            ]
+        }
+    )
+    fake_service = MusicRecommendationService(client=fake_client)
+    app.dependency_overrides[get_music_service] = lambda: fake_service
+
+    client = TestClient(app)
+
+    resp = client.get("/api/v1/music/lastfm/users/Xero21/recent", params={"limit": 5})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body) == 2
+    assert body[0] == {
+        "artist": "Deftones",
+        "track": "Digital Bath",
+        "album": "White Pony",
+        "url": "https://www.last.fm/music/Deftones/_/Digital+Bath",
+        "now_playing": True,
+    }
+    assert body[1] == {
+        "artist": "Tool",
+        "track": "Schism",
+        "album": "Lateralus",
+        "played_at": played.isoformat(),
+        "now_playing": False,
+    }

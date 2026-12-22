@@ -4,7 +4,12 @@ from dataclasses import dataclass, replace
 from datetime import date
 
 from servertools.core.exceptions import DomainError, NotFoundError
-from servertools.domains.music.client import MusicDiscoveryClient, SimilarArtist, TrackInfo
+from servertools.domains.music.client import (
+    MusicDiscoveryClient,
+    RecentTrack,
+    SimilarArtist,
+    TrackInfo,
+)
 
 DailyCache = dict[tuple[str, date], "MusicRecommendation"]
 
@@ -162,3 +167,11 @@ class MusicRecommendationService:
         daily_rec = replace(rec, recommended_date=day)
         self._daily_cache[cache_key] = daily_rec
         return daily_rec if include_trace else replace(daily_rec, trace=None)
+
+    async def get_user_recent_tracks(
+        self, username: str, *, limit: int = 20
+    ) -> list[RecentTrack]:
+        user = username.strip()
+        if not user:
+            raise DomainError("Username cannot be empty")
+        return await self._client.get_user_recent_tracks(user, limit=limit)

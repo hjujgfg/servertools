@@ -1,5 +1,6 @@
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from html import unescape
 from typing import Any, Protocol
 
@@ -33,6 +34,16 @@ class ArtistInfo:
     url: str | None = None
 
 
+@dataclass(frozen=True)
+class RecentTrack:
+    artist: str
+    track: str
+    album: str | None = None
+    url: str | None = None
+    played_at: datetime | None = None
+    now_playing: bool = False
+
+
 class MusicDiscoveryClient(Protocol):
     async def get_similar_artists(self, artist: str, limit: int = 25) -> list[SimilarArtist]: ...
 
@@ -43,6 +54,10 @@ class MusicDiscoveryClient(Protocol):
     async def get_user_top_artists(
         self, username: str, period: str = "3month", limit: int = 50
     ) -> list[str]: ...
+
+    async def get_user_recent_tracks(
+        self, username: str, limit: int = 20
+    ) -> list[RecentTrack]: ...
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -149,3 +164,62 @@ class LastFmClient:
             for item in raw_artists
             if (name := str(item.get("name", "")).strip())
         ]
+
+    async def get_user_recent_tracks(
+        self, username: str, limit: int = 20
+    ) -> list[RecentTrack]:
+        payload = await self._request(
+            "user.getrecenttracks", user=username, limit=limit
+        )
+        raw_tracks = _as_list(payload.get("recenttracks", {}).get("track"))
+        results: list[RecentTrack] = []
+        for item in raw_tracks:
+            if not isinstance(item, dict):
+                continue
+            artist_raw = item.get("artist")
+            if isinstance(artist_raw, dict):
+                artist = str(artist_raw.get("#text") or artist_raw.get("name") or "").strip()
+            else:
+                artist = str(artist_raw or "").strip()
+
+            track = str(item.get("name") or "").strip()
+            if not artist or not track:
+                continue
+
+            album_raw = item.get("album")
+            album_text = (
+                str(album_raw.get("#text") or "").strip()
+                if isinstance(album_raw, dict)
+                else str(album_raw or "").strip()
+            )
+            album = album_text or None
+
+            url = str(item.get("url") or "").strip() or None
+
+            attr = item.get("@attr")
+            now_playing = (
+                isinstance(attr, dict)
+                and str(attr.get("nowplaying", "")).lower() == "true"
+            )
+
+            played_at: datetime | None = None
+            date_raw = item.get("date")
+            if isinstance(date_raw, dict) and date_raw.get("uts") is not None:
+                try:
+                    played_at = datetime.fromtimestamp(int(date_raw["uts"]), tz=UTC)
+                except (TypeError, ValueError):
+                    played_at = None
+
+            results.append(
+                RecentTrack(
+                    artist=artist,
+                    track=track,
+                    album=album,
+                    url=url,
+                    played_at=played_at,
+                    now_playing=now_playing,
+                )
+            )
+            if len(results) >= limit:
+                break
+        return results

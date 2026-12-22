@@ -45,6 +45,15 @@ class ScrobbleResponse(BaseModel):
     created: bool | None = None
 
 
+class LastFmRecentTrackResponse(BaseModel):
+    artist: str
+    track: str
+    album: str | None = None
+    url: str | None = None
+    played_at: str | None = None
+    now_playing: bool = False
+
+
 class ListenBrainzTrackMetadata(BaseModel):
     model_config = ConfigDict(extra="allow")
 

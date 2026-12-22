@@ -21,6 +21,7 @@ from servertools.domains.music.repository import (
     TrackTagRecord,
 )
 from servertools.domains.music.schemas import (
+    LastFmRecentTrackResponse,
     ListenBrainzSubmitRequest,
     ListenBrainzSubmitResponse,
     ListenBrainzValidateTokenResponse,
@@ -147,6 +148,30 @@ async def get_daily_music_recommendation(
         refresh=refresh,
     )
     return _to_response(rec)
+
+
+@router.get(
+    "/lastfm/users/{username}/recent",
+    response_model=list[LastFmRecentTrackResponse],
+    response_model_exclude_none=True,
+)
+async def get_lastfm_user_recent_tracks(
+    username: str,
+    service: Annotated[MusicRecommendationService, Depends(get_music_service)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 20,
+) -> list[LastFmRecentTrackResponse]:
+    tracks = await service.get_user_recent_tracks(username, limit=limit)
+    return [
+        LastFmRecentTrackResponse(
+            artist=t.artist,
+            track=t.track,
+            album=t.album,
+            url=t.url,
+            played_at=t.played_at.isoformat() if t.played_at else None,
+            now_playing=t.now_playing,
+        )
+        for t in tracks
+    ]
 
 
 @router.post(

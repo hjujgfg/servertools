@@ -420,3 +420,38 @@ def test_lastfm_user_recent_endpoint() -> None:
         "played_at": played.isoformat(),
         "now_playing": False,
     }
+
+
+def test_lastfm_client_403_error_17_maps_to_private_domain_error() -> None:
+    secret_key = "super-secret-lastfm-key"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            json={"error": 17, "message": "Login: User required to be logged in"},
+        )
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = LastFmClient(api_key=secret_key, http_client=http)
+            with pytest.raises(DomainError, match="private") as exc_info:
+                await client.get_user_recent_tracks("PrivateUser")
+            assert secret_key not in str(exc_info.value)
+
+    asyncio.run(run())
+
+
+def test_lastfm_client_http_error_does_not_leak_api_key() -> None:
+    secret_key = "super-secret-lastfm-key"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Service Unavailable")
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = LastFmClient(api_key=secret_key, http_client=http)
+            with pytest.raises(UpstreamError, match="HTTP 503") as exc_info:
+                await client.get_user_recent_tracks("Xero21")
+            assert secret_key not in str(exc_info.value)
+
+    asyncio.run(run())

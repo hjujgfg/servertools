@@ -6,7 +6,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from servertools.core.exceptions import NotFoundError, UpstreamError
+from servertools.core.exceptions import DomainError, NotFoundError, UpstreamError
 
 _LASTFM_BASE_URL = "https://ws.audioscrobbler.com/2.0/"
 _READ_MORE_RE = re.compile(r"\s*<a\b[^>]*>Read more on Last\.fm</a>\.?\s*$", re.IGNORECASE)
@@ -93,20 +93,36 @@ class LastFmClient:
             **params,
         }
         try:
-            response = await self._http.get(_LASTFM_BASE_URL, params=query)
-            response.raise_for_status()
-            payload: dict[str, Any] = response.json()
+            response = await self._http.get(
+                _LASTFM_BASE_URL,
+                params=query,
+                headers={"User-Agent": "servertools/0.1"},
+            )
         except httpx.HTTPError as exc:
-            raise UpstreamError(f"Last.fm request failed: {exc}") from exc
-        except ValueError as exc:
-            raise UpstreamError("Last.fm returned invalid JSON") from exc
+            raise UpstreamError(f"Last.fm request failed ({type(exc).__name__})") from exc
 
-        if "error" in payload:
+        payload: dict[str, Any] | None = None
+        try:
+            parsed = response.json()
+            if isinstance(parsed, dict):
+                payload = parsed
+        except ValueError:
+            payload = None
+
+        if payload is not None and "error" in payload:
             code = payload.get("error")
             message = str(payload.get("message") or "Unknown Last.fm error")
             if code == 6:
                 raise NotFoundError(message)
+            if code == 17:
+                raise DomainError(f"Last.fm profile is private: {message}")
             raise UpstreamError(f"Last.fm API error ({code}): {message}")
+
+        if response.is_error:
+            raise UpstreamError(f"Last.fm request failed with HTTP {response.status_code}")
+
+        if payload is None:
+            raise UpstreamError("Last.fm returned invalid JSON")
 
         return payload
 

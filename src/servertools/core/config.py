@@ -22,7 +22,20 @@ class Settings(BaseSettings):
     weather_default_lat: float = 53.3498
     weather_default_lon: float = -6.2603
     weather_cache_ttl_seconds: int = 1800
+    youtube_api_key: str = ""
+    videos_daily_quota_budget: int = 2500
+    videos_daily_llm_limit: int = 25
+    videos_min_duration_seconds: int = 600
+    videos_preferred_languages: str = "en,ru"
     db_path: str = "data/servertools.db"
+
+    @property
+    def preferred_video_languages(self) -> tuple[str, ...]:
+        return tuple(
+            lang.strip().lower()
+            for lang in self.videos_preferred_languages.split(",")
+            if lang.strip()
+        )
 
 
 @lru_cache

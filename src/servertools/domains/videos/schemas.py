@@ -101,3 +101,80 @@ class VideoFeedbackResponse(BaseModel):
     updated_at: str
     channel_trust_state: ChannelTrustState
     channel_auto_blocked: bool = False
+
+
+class DiscoverySourceCreateRequest(BaseModel):
+    kind: DiscoverySourceKind
+    value: str = Field(..., min_length=1, max_length=200)
+    enabled: bool = True
+
+
+class DiscoverySourceResponse(BaseModel):
+    id: int
+    kind: DiscoverySourceKind
+    value: str
+    enabled: bool
+    last_polled_at: str | None = None
+    created: bool | None = None
+
+
+class DiscoverySourceDeleteResponse(BaseModel):
+    deleted: bool
+
+
+class VideoSyncRequest(BaseModel):
+    max_quota_units: int | None = Field(
+        default=None,
+        ge=1,
+        le=10000,
+        description="Optional per-run YouTube quota cap (still bounded by daily budget)",
+    )
+    max_llm_judgements: int | None = Field(
+        default=None,
+        ge=0,
+        le=200,
+        description="Optional per-run LLM craft-judgement cap (still bounded by daily limit)",
+    )
+
+
+class VideoSyncResponse(BaseModel):
+    run_id: int
+    started_at: str
+    finished_at: str
+    sources_polled: int
+    source_errors: list[str] = Field(default_factory=list)
+    candidates_found: int
+    new_candidates: int
+    stage1_passed: int
+    videos_scored: int
+    videos_rejected: int
+    youtube_quota_used: int
+    error: str | None = None
+
+
+class TopicCountResponse(BaseModel):
+    topic: str
+    count: int
+
+
+class DiscoveryRunResponse(BaseModel):
+    id: int
+    started_at: str
+    finished_at: str | None = None
+    candidates_found: int
+    videos_scored: int
+    youtube_quota_used: int
+    error: str | None = None
+
+
+class VideoStatsResponse(BaseModel):
+    quota_used_today: int
+    daily_quota_budget: int
+    videos_scored_today: int
+    daily_llm_limit: int
+    total_scored_videos: int
+    total_rejected_videos: int
+    total_channels: int
+    blocked_channels: int
+    top_topics: list[TopicCountResponse] = Field(default_factory=list)
+    last_run: DiscoveryRunResponse | None = None

@@ -2,21 +2,34 @@ from collections.abc import AsyncIterator
 from typing import Annotated, cast
 
 import httpx
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query
 
 from servertools.core.config import Settings, get_settings
 from servertools.core.llm import DeepInfraClient
-from servertools.domains.videos.clients import YouTubeDataClient
+from servertools.domains.videos.clients import (
+    HnDiscoveryClient,
+    RedditDiscoveryClient,
+    YouTubeDataClient,
+    YouTubeRssClient,
+)
 from servertools.domains.videos.repository import (
+    DiscoveryRunRecord,
+    DiscoverySourceRecord,
     FeedQuery,
     SqliteVideoRepository,
     VideoWithContext,
 )
 from servertools.domains.videos.schemas import (
     ChannelTrustState,
+    DiscoveryRunResponse,
+    DiscoverySourceCreateRequest,
+    DiscoverySourceDeleteResponse,
+    DiscoverySourceKind,
+    DiscoverySourceResponse,
     ExperienceMode,
     FeedbackState,
     LengthBucket,
+    TopicCountResponse,
     VideoChannelResponse,
     VideoFeedbackRequest,
     VideoFeedbackResponse,
@@ -24,7 +37,10 @@ from servertools.domains.videos.schemas import (
     VideoFeedResponse,
     VideoInspectRequest,
     VideoResponse,
+    VideoStatsResponse,
     VideoStatus,
+    VideoSyncRequest,
+    VideoSyncResponse,
 )
 from servertools.domains.videos.service import VideoDiscoveryService
 
@@ -42,11 +58,20 @@ async def get_video_service(
             model=settings.deepinfra_model,
             http_client=http_client,
         )
+        rss_client = YouTubeRssClient(http_client=http_client)
+        reddit_client = RedditDiscoveryClient(http_client=http_client)
+        hn_client = HnDiscoveryClient(http_client=http_client)
         yield VideoDiscoveryService(
             repository=repo,
             youtube_client=yt_client,
             llm_client=llm_client,
+            rss_client=rss_client,
+            reddit_client=reddit_client,
+            hn_client=hn_client,
             preferred_languages=settings.preferred_video_languages,
+            min_duration_seconds=settings.videos_min_duration_seconds,
+            daily_quota_budget=settings.videos_daily_quota_budget,
+            daily_llm_limit=settings.videos_daily_llm_limit,
         )
 
 
@@ -98,6 +123,31 @@ def _to_video_response(item: VideoWithContext) -> VideoResponse:
             if fb is not None
             else None
         ),
+    )
+
+
+def _to_source_response(
+    record: DiscoverySourceRecord, *, created: bool | None = None
+) -> DiscoverySourceResponse:
+    return DiscoverySourceResponse(
+        id=record.id,
+        kind=cast(DiscoverySourceKind, record.kind),
+        value=record.value,
+        enabled=record.enabled,
+        last_polled_at=record.last_polled_at.isoformat() if record.last_polled_at else None,
+        created=created,
+    )
+
+
+def _to_run_response(record: DiscoveryRunRecord) -> DiscoveryRunResponse:
+    return DiscoveryRunResponse(
+        id=record.id,
+        started_at=record.started_at.isoformat(),
+        finished_at=record.finished_at.isoformat() if record.finished_at else None,
+        candidates_found=record.candidates_found,
+        videos_scored=record.videos_scored,
+        youtube_quota_used=record.youtube_quota_used,
+        error=record.error,
     )
 
 
@@ -180,6 +230,100 @@ def get_video_feed(
         total=total,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.get(
+    "/sources",
+    response_model=list[DiscoverySourceResponse],
+    response_model_exclude_none=True,
+)
+def list_discovery_sources(
+    service: Annotated[VideoDiscoveryService, Depends(get_video_service)],
+    enabled_only: Annotated[bool, Query(description="Only return enabled sources")] = False,
+) -> list[DiscoverySourceResponse]:
+    sources = service.list_sources(enabled_only=enabled_only, seed_defaults_if_empty=True)
+    return [_to_source_response(src) for src in sources]
+
+
+@router.post(
+    "/sources",
+    response_model=DiscoverySourceResponse,
+    response_model_exclude_none=True,
+)
+def add_discovery_source(
+    body: DiscoverySourceCreateRequest,
+    service: Annotated[VideoDiscoveryService, Depends(get_video_service)],
+) -> DiscoverySourceResponse:
+    record, created = service.add_source(kind=body.kind, value=body.value, enabled=body.enabled)
+    return _to_source_response(record, created=created)
+
+
+@router.delete(
+    "/sources/{source_id}",
+    response_model=DiscoverySourceDeleteResponse,
+)
+def delete_discovery_source(
+    source_id: int,
+    service: Annotated[VideoDiscoveryService, Depends(get_video_service)],
+) -> DiscoverySourceDeleteResponse:
+    deleted = service.delete_source(source_id)
+    return DiscoverySourceDeleteResponse(deleted=deleted)
+
+
+@router.post(
+    "/sync",
+    response_model=VideoSyncResponse,
+    response_model_exclude_none=True,
+)
+async def trigger_video_sync(
+    service: Annotated[VideoDiscoveryService, Depends(get_video_service)],
+    body: Annotated[VideoSyncRequest | None, Body()] = None,
+) -> VideoSyncResponse:
+    req = body or VideoSyncRequest()
+    outcome = await service.sync(
+        max_quota_units=req.max_quota_units,
+        max_llm_judgements=req.max_llm_judgements,
+    )
+    return VideoSyncResponse(
+        run_id=outcome.run_id,
+        started_at=outcome.started_at.isoformat(),
+        finished_at=outcome.finished_at.isoformat(),
+        sources_polled=outcome.sources_polled,
+        source_errors=list(outcome.source_errors),
+        candidates_found=outcome.candidates_found,
+        new_candidates=outcome.new_candidates,
+        stage1_passed=outcome.stage1_passed,
+        videos_scored=outcome.videos_scored,
+        videos_rejected=outcome.videos_rejected,
+        youtube_quota_used=outcome.youtube_quota_used,
+        error=outcome.error,
+    )
+
+
+@router.get(
+    "/stats",
+    response_model=VideoStatsResponse,
+    response_model_exclude_none=True,
+)
+def get_video_stats(
+    service: Annotated[VideoDiscoveryService, Depends(get_video_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> VideoStatsResponse:
+    snapshot = service.get_stats()
+    return VideoStatsResponse(
+        quota_used_today=snapshot.quota_used_today,
+        daily_quota_budget=settings.videos_daily_quota_budget,
+        videos_scored_today=snapshot.videos_scored_today,
+        daily_llm_limit=settings.videos_daily_llm_limit,
+        total_scored_videos=snapshot.total_scored_videos,
+        total_rejected_videos=snapshot.total_rejected_videos,
+        total_channels=snapshot.total_channels,
+        blocked_channels=snapshot.blocked_channels,
+        top_topics=[
+            TopicCountResponse(topic=topic, count=count) for topic, count in snapshot.top_topics
+        ],
+        last_run=_to_run_response(snapshot.last_run) if snapshot.last_run else None,
     )
 
 

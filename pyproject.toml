@@ -23,6 +23,7 @@ dev = [
 
 [project.scripts]
 servertools = "servertools.main:run"
+servertools-videos-sync = "servertools.domains.videos.cli:run_sync"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/servertools"]

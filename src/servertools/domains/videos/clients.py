@@ -1,7 +1,9 @@
+import html
 import re
+import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from urllib.parse import parse_qs, urlparse
 
@@ -10,7 +12,19 @@ import httpx
 from servertools.core.exceptions import DomainError, UpstreamError
 
 _YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
+_YOUTUBE_RSS_URL = "https://www.youtube.com/feeds/videos.xml"
+_REDDIT_BASE_URL = "https://www.reddit.com"
+_HN_ALGOLIA_URL = "https://hn.algolia.com/api/v1/search_by_date"
+_REDDIT_USER_AGENT = "servertools:videos-discovery/0.1 (personal anti-slop feed)"
+_ATOM_NS = "{http://www.w3.org/2005/Atom}"
+_YT_NS = "{http://www.youtube.com/xml/schemas/2015}"
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_YOUTUBE_URL_IN_TEXT_RE = re.compile(
+    r"https?://(?:(?:www|m|music)\.)?"
+    r"(?:youtube\.com/(?:watch\?[^\s\"'<>]*?v=|shorts/|embed/|live/|v/)|youtu\.be/)"
+    r"([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
 _ISO8601_DURATION_RE = re.compile(
     r"^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$"
 )
@@ -417,3 +431,313 @@ def _parse_channel_item(item: dict[str, Any]) -> YouTubeChannelMeta | None:
         published_at=_parse_iso_datetime(snippet.get("publishedAt")),
         uploads_playlist_id=str(uploads).strip() if uploads else None,
     )
+
+
+@dataclass(frozen=True)
+class DiscoveredCandidate:
+    video_id: str
+    discovered_via: str
+    title_hint: str | None = None
+    score_hint: int | None = None
+
+
+class YouTubeRssDiscoveryClient(Protocol):
+    async def fetch_channel_videos(self, channel_id: str) -> list[DiscoveredCandidate]: ...
+
+
+class RedditDiscoveryProtocol(Protocol):
+    async def fetch_subreddit_videos(
+        self, subreddit: str, *, limit: int = 50
+    ) -> list[DiscoveredCandidate]: ...
+
+
+class HnDiscoveryProtocol(Protocol):
+    async def fetch_videos(
+        self, *, min_points: int = 30, limit: int = 50, lookback_days: int = 14
+    ) -> list[DiscoveredCandidate]: ...
+
+
+def extract_youtube_video_ids_from_text(text: str | None) -> list[str]:
+    """Extract unique 11-char YouTube video IDs from URLs embedded in text or HTML."""
+    if not text:
+        return []
+    unescaped = html.unescape(text)
+    seen: set[str] = set()
+    ids: list[str] = []
+    for match in _YOUTUBE_URL_IN_TEXT_RE.finditer(unescaped):
+        vid = match.group(1)
+        if vid not in seen:
+            seen.add(vid)
+            ids.append(vid)
+    return ids
+
+
+def parse_youtube_rss_xml(
+    xml_text: str, *, discovered_via: str = "seed_rss"
+) -> list[DiscoveredCandidate]:
+    """Parse a YouTube channel Atom feed into discovered video candidates."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise UpstreamError("Failed to parse YouTube RSS XML") from exc
+
+    seen: set[str] = set()
+    results: list[DiscoveredCandidate] = []
+    for entry in root.findall(f"{_ATOM_NS}entry"):
+        vid_el = entry.find(f"{_YT_NS}videoId")
+        video_id = (vid_el.text or "").strip() if vid_el is not None else ""
+        if not video_id or not _VIDEO_ID_RE.fullmatch(video_id) or video_id in seen:
+            continue
+        seen.add(video_id)
+        title_el = entry.find(f"{_ATOM_NS}title")
+        title = (title_el.text or "").strip() if title_el is not None else None
+        results.append(
+            DiscoveredCandidate(
+                video_id=video_id,
+                discovered_via=discovered_via,
+                title_hint=title or None,
+            )
+        )
+    return results
+
+
+def _normalize_subreddit(subreddit: str) -> str:
+    clean = subreddit.strip()
+    if clean.lower().startswith("/r/"):
+        clean = clean[3:]
+    elif clean.lower().startswith("r/"):
+        clean = clean[2:]
+    return clean.strip("/")
+
+
+def parse_reddit_json(payload: dict[str, Any], *, subreddit: str) -> list[DiscoveredCandidate]:
+    """Extract YouTube video candidates from a Reddit listing JSON payload."""
+    clean_sub = _normalize_subreddit(subreddit)
+    discovered_via = f"reddit:r/{clean_sub}"
+    children = payload.get("data", {}).get("children")
+    if not isinstance(children, list):
+        return []
+
+    by_id: dict[str, DiscoveredCandidate] = {}
+    for child in children:
+        if not isinstance(child, dict):
+            continue
+        post = child.get("data")
+        if not isinstance(post, dict) or post.get("stickied"):
+            continue
+        title = str(post.get("title") or "").strip() or None
+        ups = _safe_int(post.get("ups"), default=0)
+        blob_parts = [
+            str(post.get("url") or ""),
+            str(post.get("url_overridden_by_dest") or ""),
+            str(post.get("selftext") or ""),
+        ]
+        for vid in extract_youtube_video_ids_from_text(" ".join(blob_parts)):
+            existing = by_id.get(vid)
+            if existing is None or (existing.score_hint or 0) < ups:
+                by_id[vid] = DiscoveredCandidate(
+                    video_id=vid,
+                    discovered_via=discovered_via,
+                    title_hint=title,
+                    score_hint=ups,
+                )
+    return list(by_id.values())
+
+
+def parse_reddit_rss_xml(xml_text: str, *, subreddit: str) -> list[DiscoveredCandidate]:
+    """Extract YouTube video candidates from a Reddit Atom RSS feed."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise UpstreamError("Failed to parse Reddit RSS XML") from exc
+
+    clean_sub = _normalize_subreddit(subreddit)
+    discovered_via = f"reddit:r/{clean_sub}"
+    seen: set[str] = set()
+    results: list[DiscoveredCandidate] = []
+    for entry in root.findall(f"{_ATOM_NS}entry"):
+        title_el = entry.find(f"{_ATOM_NS}title")
+        title = (title_el.text or "").strip() if title_el is not None else None
+        content_el = entry.find(f"{_ATOM_NS}content")
+        content_text = (content_el.text or "") if content_el is not None else ""
+        link_el = entry.find(f"{_ATOM_NS}link")
+        link_href = link_el.attrib.get("href", "") if link_el is not None else ""
+
+        for vid in extract_youtube_video_ids_from_text(f"{link_href} {content_text}"):
+            if vid in seen:
+                continue
+            seen.add(vid)
+            results.append(
+                DiscoveredCandidate(
+                    video_id=vid,
+                    discovered_via=discovered_via,
+                    title_hint=title or None,
+                )
+            )
+    return results
+
+
+def parse_hn_hits(
+    payload: dict[str, Any], *, min_points: int = 30
+) -> list[DiscoveredCandidate]:
+    """Extract YouTube video candidates from an Algolia HN API response."""
+    hits = payload.get("hits")
+    if not isinstance(hits, list):
+        return []
+
+    by_id: dict[str, DiscoveredCandidate] = {}
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        points = _safe_int(hit.get("points"), default=0)
+        if points < min_points:
+            continue
+        title = str(hit.get("title") or "").strip() or None
+        blob = f"{hit.get('url') or ''} {hit.get('story_text') or ''}"
+        for vid in extract_youtube_video_ids_from_text(blob):
+            existing = by_id.get(vid)
+            if existing is None or (existing.score_hint or 0) < points:
+                by_id[vid] = DiscoveredCandidate(
+                    video_id=vid,
+                    discovered_via="hn",
+                    title_hint=title,
+                    score_hint=points,
+                )
+    return list(by_id.values())
+
+
+class YouTubeRssClient:
+    """Zero-quota YouTube channel Atom RSS client."""
+
+    def __init__(self, http_client: httpx.AsyncClient) -> None:
+        self._http = http_client
+
+    async def fetch_channel_videos(self, channel_id: str) -> list[DiscoveredCandidate]:
+        clean_id = channel_id.strip()
+        if not clean_id:
+            return []
+        try:
+            response = await self._http.get(
+                _YOUTUBE_RSS_URL,
+                params={"channel_id": clean_id},
+                headers={"User-Agent": "servertools/0.1"},
+            )
+        except httpx.HTTPError as exc:
+            raise UpstreamError(f"YouTube RSS request failed ({type(exc).__name__})") from exc
+
+        if response.is_error:
+            raise UpstreamError(f"YouTube RSS request failed with HTTP {response.status_code}")
+
+        return parse_youtube_rss_xml(response.text, discovered_via="seed_rss")
+
+
+class RedditDiscoveryClient:
+    """Zero-quota Reddit YouTube link discovery client with JSON + RSS fallback."""
+
+    def __init__(self, http_client: httpx.AsyncClient) -> None:
+        self._http = http_client
+
+    async def fetch_subreddit_videos(
+        self, subreddit: str, *, limit: int = 50
+    ) -> list[DiscoveredCandidate]:
+        clean_sub = _normalize_subreddit(subreddit)
+        if not clean_sub:
+            return []
+
+        clamped = max(1, min(limit, 100))
+        headers = {"User-Agent": _REDDIT_USER_AGENT, "Accept": "application/json"}
+        json_url = f"{_REDDIT_BASE_URL}/r/{clean_sub}/hot.json"
+
+        try:
+            response = await self._http.get(json_url, params={"limit": clamped}, headers=headers)
+        except httpx.HTTPError as exc:
+            raise UpstreamError(f"Reddit request failed ({type(exc).__name__})") from exc
+
+        if response.status_code in {403, 429}:
+            return await self._fetch_rss_fallback(clean_sub, limit=clamped)
+
+        if response.is_error:
+            raise UpstreamError(
+                f"Reddit r/{clean_sub} request failed with HTTP {response.status_code}"
+            )
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise UpstreamError(f"Reddit r/{clean_sub} returned invalid JSON") from exc
+
+        if not isinstance(payload, dict):
+            raise UpstreamError(f"Reddit r/{clean_sub} returned unexpected payload")
+        return parse_reddit_json(payload, subreddit=clean_sub)
+
+    async def _fetch_rss_fallback(
+        self, clean_sub: str, *, limit: int
+    ) -> list[DiscoveredCandidate]:
+        rss_url = f"{_REDDIT_BASE_URL}/r/{clean_sub}/.rss"
+        try:
+            response = await self._http.get(
+                rss_url,
+                params={"limit": limit},
+                headers={"User-Agent": _REDDIT_USER_AGENT},
+            )
+        except httpx.HTTPError as exc:
+            raise UpstreamError(f"Reddit RSS fallback failed ({type(exc).__name__})") from exc
+
+        if response.is_error:
+            raise UpstreamError(
+                f"Reddit r/{clean_sub} RSS fallback failed with HTTP {response.status_code}"
+            )
+        return parse_reddit_rss_xml(response.text, subreddit=clean_sub)
+
+
+class HnDiscoveryClient:
+    """Hacker News Algolia API client for discovering highly upvoted YouTube links."""
+
+    def __init__(self, http_client: httpx.AsyncClient) -> None:
+        self._http = http_client
+
+    async def fetch_videos(
+        self, *, min_points: int = 30, limit: int = 50, lookback_days: int = 14
+    ) -> list[DiscoveredCandidate]:
+        clamped_limit = max(1, min(limit, 100))
+        numeric_filters = [f"points>={max(0, min_points)}"]
+        if lookback_days > 0:
+            cutoff = int((datetime.now(UTC) - timedelta(days=lookback_days)).timestamp())
+            numeric_filters.append(f"created_at_i>={cutoff}")
+        filter_str = ",".join(numeric_filters)
+
+        by_id: dict[str, DiscoveredCandidate] = {}
+        for query in ("youtube.com", "youtu.be"):
+            try:
+                response = await self._http.get(
+                    _HN_ALGOLIA_URL,
+                    params={
+                        "tags": "story",
+                        "query": query,
+                        "restrictSearchableAttributes": "url",
+                        "numericFilters": filter_str,
+                        "hitsPerPage": clamped_limit,
+                    },
+                    headers={"User-Agent": "servertools/0.1"},
+                )
+            except httpx.HTTPError as exc:
+                raise UpstreamError(f"HN Algolia request failed ({type(exc).__name__})") from exc
+
+            if response.is_error:
+                raise UpstreamError(f"HN Algolia request failed with HTTP {response.status_code}")
+
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise UpstreamError("HN Algolia returned invalid JSON") from exc
+
+            if not isinstance(payload, dict):
+                continue
+
+            for cand in parse_hn_hits(payload, min_points=min_points):
+                existing = by_id.get(cand.video_id)
+                if existing is None or (existing.score_hint or 0) < (cand.score_hint or 0):
+                    by_id[cand.video_id] = cand
+
+        return list(by_id.values())
+

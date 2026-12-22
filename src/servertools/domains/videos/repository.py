@@ -193,6 +193,18 @@ class FeedQuery:
     offset: int = 0
 
 
+@dataclass(frozen=True)
+class VideoStatsSnapshot:
+    quota_used_today: int
+    videos_scored_today: int
+    total_scored_videos: int
+    total_rejected_videos: int
+    total_channels: int
+    blocked_channels: int
+    top_topics: tuple[tuple[str, int], ...]
+    last_run: DiscoveryRunRecord | None
+
+
 class VideoRepository(Protocol):
     def upsert_channel(self, channel: VideoChannelRecord) -> VideoChannelRecord: ...
 
@@ -205,6 +217,8 @@ class VideoRepository(Protocol):
     def upsert_video(self, video: VideoRecord) -> VideoRecord: ...
 
     def get_video(self, video_id: str) -> VideoWithContext | None: ...
+
+    def get_existing_video_ids(self, video_ids: Sequence[str]) -> set[str]: ...
 
     def list_feed(self, query: FeedQuery) -> tuple[list[VideoWithContext], int]: ...
 
@@ -224,6 +238,33 @@ class VideoRepository(Protocol):
     ) -> int: ...
 
     def list_sources(self, *, enabled_only: bool = False) -> list[DiscoverySourceRecord]: ...
+
+    def add_source(
+        self, *, kind: str, value: str, enabled: bool = True
+    ) -> tuple[DiscoverySourceRecord, bool]: ...
+
+    def delete_source(self, source_id: int) -> bool: ...
+
+    def mark_source_polled(self, source_id: int, polled_at: datetime) -> None: ...
+
+    def start_discovery_run(self, started_at: datetime) -> int: ...
+
+    def finish_discovery_run(
+        self,
+        run_id: int,
+        *,
+        finished_at: datetime,
+        candidates_found: int,
+        videos_scored: int,
+        youtube_quota_used: int,
+        error: str | None = None,
+    ) -> DiscoveryRunRecord: ...
+
+    def get_quota_used_since(self, since: datetime) -> int: ...
+
+    def get_videos_scored_since(self, since: datetime) -> int: ...
+
+    def get_stats(self, *, today_start: datetime) -> VideoStatsSnapshot: ...
 
 
 def _to_utc_iso(dt: datetime | None) -> str | None:
@@ -746,13 +787,214 @@ class SqliteVideoRepository:
         sql += " ORDER BY kind ASC, value COLLATE NOCASE ASC"
         with sqlite_connection(self._db_path) as conn:
             rows = conn.execute(sql).fetchall()
-        return [
-            DiscoverySourceRecord(
-                id=int(row["id"]),
-                kind=str(row["kind"]),
-                value=str(row["value"]),
-                enabled=bool(row["enabled"]),
-                last_polled_at=_parse_utc_iso(row["last_polled_at"]),
+        return [_row_to_source(row) for row in rows]
+
+    def get_existing_video_ids(self, video_ids: Sequence[str]) -> set[str]:
+        unique_ids = list({vid.strip() for vid in video_ids if vid.strip()})
+        if not unique_ids:
+            return set()
+        found: set[str] = set()
+        with sqlite_connection(self._db_path) as conn:
+            for idx in range(0, len(unique_ids), 500):
+                batch = unique_ids[idx : idx + 500]
+                placeholders = ", ".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT video_id FROM videos WHERE video_id IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                found.update(str(row["video_id"]) for row in rows)
+        return found
+
+    def add_source(
+        self, *, kind: str, value: str, enabled: bool = True
+    ) -> tuple[DiscoverySourceRecord, bool]:
+        enabled_int = 1 if enabled else 0
+        with sqlite_connection(self._db_path) as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO discovery_sources (kind, value, enabled)
+                VALUES (?, ?, ?)
+                """,
+                (kind, value, enabled_int),
             )
-            for row in rows
-        ]
+            created = cur.rowcount > 0
+            row = conn.execute(
+                """
+                SELECT id, kind, value, enabled, last_polled_at
+                FROM discovery_sources
+                WHERE kind = ? AND value = ? COLLATE NOCASE
+                """,
+                (kind, value),
+            ).fetchone()
+        return _row_to_source(row), created
+
+    def delete_source(self, source_id: int) -> bool:
+        with sqlite_connection(self._db_path) as conn:
+            cur = conn.execute("DELETE FROM discovery_sources WHERE id = ?", (source_id,))
+        return cur.rowcount > 0
+
+    def mark_source_polled(self, source_id: int, polled_at: datetime) -> None:
+        with sqlite_connection(self._db_path) as conn:
+            conn.execute(
+                "UPDATE discovery_sources SET last_polled_at = ? WHERE id = ?",
+                (_to_utc_iso(polled_at), source_id),
+            )
+
+    def start_discovery_run(self, started_at: datetime) -> int:
+        with sqlite_connection(self._db_path) as conn:
+            cur = conn.execute(
+                "INSERT INTO discovery_runs (started_at) VALUES (?)",
+                (_to_utc_iso(started_at),),
+            )
+            return int(cur.lastrowid or 0)
+
+    def finish_discovery_run(
+        self,
+        run_id: int,
+        *,
+        finished_at: datetime,
+        candidates_found: int,
+        videos_scored: int,
+        youtube_quota_used: int,
+        error: str | None = None,
+    ) -> DiscoveryRunRecord:
+        with sqlite_connection(self._db_path) as conn:
+            conn.execute(
+                """
+                UPDATE discovery_runs
+                SET finished_at = ?,
+                    candidates_found = ?,
+                    videos_scored = ?,
+                    youtube_quota_used = ?,
+                    error = ?
+                WHERE id = ?
+                """,
+                (
+                    _to_utc_iso(finished_at),
+                    candidates_found,
+                    videos_scored,
+                    youtube_quota_used,
+                    error,
+                    run_id,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT id, started_at, finished_at, candidates_found,
+                       videos_scored, youtube_quota_used, error
+                FROM discovery_runs
+                WHERE id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+        return _row_to_run(row)
+
+    def get_quota_used_since(self, since: datetime) -> int:
+        with sqlite_connection(self._db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(youtube_quota_used), 0) AS total
+                FROM discovery_runs
+                WHERE started_at >= ?
+                """,
+                (_to_utc_iso(since),),
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def get_videos_scored_since(self, since: datetime) -> int:
+        with sqlite_connection(self._db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(videos_scored), 0) AS total
+                FROM discovery_runs
+                WHERE started_at >= ?
+                """,
+                (_to_utc_iso(since),),
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def get_stats(self, *, today_start: datetime) -> VideoStatsSnapshot:
+        since_iso = _to_utc_iso(today_start)
+        with sqlite_connection(self._db_path) as conn:
+            today_row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(youtube_quota_used), 0) AS quota_used,
+                    COALESCE(SUM(videos_scored), 0) AS scored_today
+                FROM discovery_runs
+                WHERE started_at >= ?
+                """,
+                (since_iso,),
+            ).fetchone()
+
+            video_counts = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status = 'scored' THEN 1 ELSE 0 END) AS scored,
+                    SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS rejected
+                FROM videos
+                """
+            ).fetchone()
+
+            channel_counts = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN trust_state = 'blocked' THEN 1 ELSE 0 END) AS blocked
+                FROM video_channels
+                """
+            ).fetchone()
+
+            topic_rows = conn.execute(
+                """
+                SELECT lower(je.value) AS topic, COUNT(*) AS cnt
+                FROM videos v, json_each(COALESCE(v.topics_json, '[]')) je
+                WHERE v.status = 'scored'
+                GROUP BY lower(je.value)
+                ORDER BY cnt DESC, topic ASC
+                LIMIT 15
+                """
+            ).fetchall()
+
+            last_run_row = conn.execute(
+                """
+                SELECT id, started_at, finished_at, candidates_found,
+                       videos_scored, youtube_quota_used, error
+                FROM discovery_runs
+                ORDER BY id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+
+        return VideoStatsSnapshot(
+            quota_used_today=int(today_row["quota_used"]) if today_row is not None else 0,
+            videos_scored_today=int(today_row["scored_today"]) if today_row is not None else 0,
+            total_scored_videos=int(video_counts["scored"] or 0) if video_counts else 0,
+            total_rejected_videos=int(video_counts["rejected"] or 0) if video_counts else 0,
+            total_channels=int(channel_counts["total"] or 0) if channel_counts else 0,
+            blocked_channels=int(channel_counts["blocked"] or 0) if channel_counts else 0,
+            top_topics=tuple((str(r["topic"]), int(r["cnt"])) for r in topic_rows),
+            last_run=_row_to_run(last_run_row) if last_run_row is not None else None,
+        )
+
+
+def _row_to_source(row: sqlite3.Row) -> DiscoverySourceRecord:
+    return DiscoverySourceRecord(
+        id=int(row["id"]),
+        kind=str(row["kind"]),
+        value=str(row["value"]),
+        enabled=bool(row["enabled"]),
+        last_polled_at=_parse_utc_iso(row["last_polled_at"]),
+    )
+
+
+def _row_to_run(row: sqlite3.Row) -> DiscoveryRunRecord:
+    return DiscoveryRunRecord(
+        id=int(row["id"]),
+        started_at=_parse_utc_iso(str(row["started_at"])) or datetime.now(UTC),
+        finished_at=_parse_utc_iso(row["finished_at"]),
+        candidates_found=int(row["candidates_found"] or 0),
+        videos_scored=int(row["videos_scored"] or 0),
+        youtube_quota_used=int(row["youtube_quota_used"] or 0),
+        error=str(row["error"]) if row["error"] is not None else None,
+    )

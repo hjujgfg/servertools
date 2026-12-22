@@ -82,3 +82,18 @@ cp deploy/backup.env.example deploy/backup.env
 ```
 
 Check timer/logs: `systemctl --user list-timers servertools-backup.timer` / `journalctl --user -u servertools-backup`.
+
+## YouTube Discovery Sync Timer
+
+Run manually or install the daily `systemd --user` timer (`deploy/servertools-videos-sync.{service,timer}.template`) on the VPS:
+
+```bash
+servertools-videos-sync              # run a single discovery + scoring batch
+# render & install systemd user timer:
+sed "s|__APP_DIR__|${PWD}|g" deploy/servertools-videos-sync.service.template \
+  > ~/.config/systemd/user/servertools-videos-sync.service
+install -m 644 deploy/servertools-videos-sync.timer.template \
+  ~/.config/systemd/user/servertools-videos-sync.timer
+systemctl --user daemon-reload
+systemctl --user enable --now servertools-videos-sync.timer
+```

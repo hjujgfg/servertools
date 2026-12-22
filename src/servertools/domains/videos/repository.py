@@ -259,6 +259,16 @@ class VideoRepository(Protocol):
 
     def get_existing_video_ids(self, video_ids: Sequence[str]) -> set[str]: ...
 
+    def list_unscored_candidates(
+        self,
+        *,
+        limit: int = 25,
+        exclude_video_ids: Sequence[str] = (),
+        breakout_threshold: float = 3.0,
+    ) -> list[VideoWithContext]: ...
+
+    def update_video_status(self, video_id: str, status: str) -> None: ...
+
     def list_feed(self, query: FeedQuery) -> tuple[list[VideoWithContext], int]: ...
 
     def list_pick_candidates(
@@ -853,6 +863,91 @@ class SqliteVideoRepository:
                     pick_count = video_picks.pick_count + 1
                 """,
                 (video_id, picked_iso),
+            )
+
+    def list_unscored_candidates(
+        self,
+        *,
+        limit: int = 25,
+        exclude_video_ids: Sequence[str] = (),
+        breakout_threshold: float = 3.0,
+    ) -> list[VideoWithContext]:
+        if limit <= 0:
+            return []
+
+        excluded = [vid.strip() for vid in exclude_video_ids if vid.strip()]
+        base_where = [
+            "v.status = 'candidate'",
+            "v.craft_score IS NULL",
+            "c.trust_state != 'blocked'",
+        ]
+        base_params: list[object] = []
+        if excluded:
+            placeholders = ", ".join("?" for _ in excluded)
+            base_where.append(f"v.video_id NOT IN ({placeholders})")
+            base_params.extend(excluded)
+        where_sql = " AND ".join(base_where)
+
+        breakout_quota = max(1, int(round(limit * 0.4))) if limit > 1 else 0
+
+        with sqlite_connection(self._db_path) as conn:
+            chosen: list[VideoWithContext] = []
+            chosen_ids: set[str] = set()
+
+            if breakout_quota > 0:
+                breakout_rows = conn.execute(
+                    f"""
+                    {_VIDEO_CONTEXT_SELECT}
+                    WHERE {where_sql}
+                      AND c.trust_state = 'discovered'
+                      AND v.breakout_ratio >= ?
+                    ORDER BY
+                        v.breakout_ratio DESC,
+                        v.pre_score DESC,
+                        v.discovered_at DESC
+                    LIMIT ?
+                    """,
+                    [*base_params, breakout_threshold, breakout_quota],
+                ).fetchall()
+                for row in breakout_rows:
+                    item = _row_to_video_with_context(row)
+                    chosen.append(item)
+                    chosen_ids.add(item.video.video_id)
+
+            remaining = limit - len(chosen)
+            if remaining > 0:
+                top_rows = conn.execute(
+                    f"""
+                    {_VIDEO_CONTEXT_SELECT}
+                    WHERE {where_sql}
+                    ORDER BY
+                        v.pre_score DESC,
+                        COALESCE(v.like_ratio, 0.0) DESC,
+                        COALESCE(v.breakout_ratio, 0.0) DESC,
+                        v.discovered_at DESC
+                    LIMIT ?
+                    """,
+                    [*base_params, limit],
+                ).fetchall()
+                for row in top_rows:
+                    if len(chosen) >= limit:
+                        break
+                    item = _row_to_video_with_context(row)
+                    if item.video.video_id not in chosen_ids:
+                        chosen.append(item)
+                        chosen_ids.add(item.video.video_id)
+
+        chosen.sort(
+            key=lambda item: (item.video.pre_score, item.video.breakout_ratio or 0.0),
+            reverse=True,
+        )
+        return chosen
+
+    def update_video_status(self, video_id: str, status: str) -> None:
+        with sqlite_connection(self._db_path) as conn:
+            conn.execute(
+                "UPDATE videos SET status = ? WHERE video_id = ?",
+                (status, video_id),
             )
 
     def set_feedback(

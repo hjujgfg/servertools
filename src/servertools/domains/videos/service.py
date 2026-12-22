@@ -10,6 +10,7 @@ from servertools.domains.videos.clients import (
     DiscoveredCandidate,
     HnDiscoveryProtocol,
     RedditDiscoveryProtocol,
+    YouTubeChannelMeta,
     YouTubeClient,
     YouTubeRssDiscoveryClient,
     YouTubeVideoMeta,
@@ -31,6 +32,7 @@ from servertools.domains.videos.repository import (
 from servertools.domains.videos.scoring import (
     CraftJudgement,
     Stage1Candidate,
+    Stage1Metrics,
     check_hard_prefilters,
     compute_stage1_metrics,
     judge_video_craft,
@@ -73,6 +75,7 @@ class SyncOutcome:
     youtube_quota_used: int
     search_probes_run: int = 0
     hops_expanded: int = 0
+    backlog_scored: int = 0
     error: str | None = None
 
 
@@ -410,6 +413,7 @@ class VideoDiscoveryService:
         new_candidates_count = 0
         stage1_passed_count = 0
         videos_scored = 0
+        backlog_scored = 0
         videos_rejected = 0
         quota_used = 0
 
@@ -488,172 +492,124 @@ class VideoDiscoveryService:
                         source_errors.append(f"search_query:{src.value}: {exc.message}")
 
             candidates_found = len(discovered_by_id)
-            if not discovered_by_id or quota_used >= quota_budget:
-                finished_at = self._clock()
-                error_summary = "; ".join(source_errors) if source_errors else None
-                self._repo.finish_discovery_run(
-                    run_id,
-                    finished_at=finished_at,
-                    candidates_found=candidates_found,
-                    videos_scored=0,
-                    youtube_quota_used=quota_used,
-                    error=error_summary,
-                )
-                return SyncOutcome(
-                    run_id=run_id,
-                    started_at=started_at,
-                    finished_at=finished_at,
-                    sources_polled=sources_polled,
-                    source_errors=tuple(source_errors),
-                    candidates_found=candidates_found,
-                    new_candidates=0,
-                    stage1_passed=0,
-                    videos_scored=0,
-                    videos_rejected=0,
-                    youtube_quota_used=quota_used,
-                    search_probes_run=search_probes_run,
-                    hops_expanded=hops_expanded,
-                    error=error_summary,
-                )
+            attempted_stage2_ids: set[str] = set()
 
             # 2. Skip already-known video IDs before touching YouTube Data API quota
-            existing_ids = self._repo.get_existing_video_ids(list(discovered_by_id.keys()))
-            new_candidates = [
-                cand for vid, cand in discovered_by_id.items() if vid not in existing_ids
-            ]
-            new_candidates_count = len(new_candidates)
+            new_candidates: list[DiscoveredCandidate] = []
+            if discovered_by_id and quota_used < quota_budget:
+                existing_ids = self._repo.get_existing_video_ids(list(discovered_by_id.keys()))
+                new_candidates = [
+                    cand for vid, cand in discovered_by_id.items() if vid not in existing_ids
+                ]
+                new_candidates_count = len(new_candidates)
 
-            if not new_candidates:
-                finished_at = self._clock()
-                error_summary = "; ".join(source_errors) if source_errors else None
-                self._repo.finish_discovery_run(
-                    run_id,
-                    finished_at=finished_at,
-                    candidates_found=candidates_found,
-                    videos_scored=0,
-                    youtube_quota_used=quota_used,
-                    error=error_summary,
-                )
-                return SyncOutcome(
-                    run_id=run_id,
-                    started_at=started_at,
-                    finished_at=finished_at,
-                    sources_polled=sources_polled,
-                    source_errors=tuple(source_errors),
-                    candidates_found=candidates_found,
-                    new_candidates=0,
-                    stage1_passed=0,
-                    videos_scored=0,
-                    videos_rejected=0,
-                    youtube_quota_used=quota_used,
-                    search_probes_run=search_probes_run,
-                    hops_expanded=hops_expanded,
-                    error=error_summary,
-                )
-
-            # 3. Stage 1: Batch-fetch YouTube video & channel metadata within quota
-            yt_videos = []
-            new_ids = [c.video_id for c in new_candidates]
-            for idx in range(0, len(new_ids), _YT_BATCH_SIZE):
-                if quota_used >= quota_budget:
-                    break
-                batch = new_ids[idx : idx + _YT_BATCH_SIZE]
-                yt_videos.extend(await self._youtube.get_videos(batch))
-                quota_used += 1
-
-            channel_ids = list({v.channel_id for v in yt_videos})
-            yt_channels_by_id = {}
-            for idx in range(0, len(channel_ids), _YT_BATCH_SIZE):
-                if quota_used >= quota_budget:
-                    break
-                batch = channel_ids[idx : idx + _YT_BATCH_SIZE]
-                fetched_channels = await self._youtube.get_channels(batch)
-                quota_used += 1
-                for ch in fetched_channels:
-                    yt_channels_by_id[ch.channel_id] = ch
-
-            now = self._clock()
+            # 3. Stage 1: Batch-fetch YouTube video & channel metadata for new candidates
             stage1_passing: list[Stage1Candidate] = []
-            for yt_video in yt_videos:
-                yt_channel = yt_channels_by_id.get(yt_video.channel_id)
-                is_seed = yt_video.channel_id in seed_channel_ids
-                stored_channel = self._repo.upsert_channel(
-                    VideoChannelRecord(
-                        channel_id=yt_video.channel_id,
-                        name=yt_channel.name if yt_channel else yt_video.channel_title,
-                        subscriber_count=yt_channel.subscriber_count if yt_channel else None,
-                        video_count=yt_channel.video_count if yt_channel else None,
-                        published_at=yt_channel.published_at if yt_channel else None,
-                        uploads_playlist_id=yt_channel.uploads_playlist_id if yt_channel else None,
-                        trust_state="seed" if is_seed else "discovered",
-                        last_fetched_at=now,
-                    )
-                )
-                if is_seed and stored_channel.trust_state == "discovered":
-                    self._repo.update_channel_trust_state(stored_channel.channel_id, "seed")
-                    stored_channel = self._repo.get_channel(stored_channel.channel_id) or (
-                        stored_channel
-                    )
+            now = self._clock()
+            if new_candidates and quota_used < quota_budget:
+                yt_videos = []
+                new_ids = [c.video_id for c in new_candidates]
+                for idx in range(0, len(new_ids), _YT_BATCH_SIZE):
+                    if quota_used >= quota_budget:
+                        break
+                    batch = new_ids[idx : idx + _YT_BATCH_SIZE]
+                    yt_videos.extend(await self._youtube.get_videos(batch))
+                    quota_used += 1
 
-                metrics = compute_stage1_metrics(
-                    yt_video,
-                    yt_channel,
-                    now=now,
-                    preferred_languages=self._preferred_languages,
-                )
-                rejection_reasons = check_hard_prefilters(
-                    yt_video,
-                    channel_trust_state=stored_channel.trust_state,
-                    min_duration_seconds=self._min_duration_seconds,
-                )
-                discovered_via = discovered_by_id[yt_video.video_id].discovered_via
-                status = "rejected" if rejection_reasons else "candidate"
-                if rejection_reasons:
-                    videos_rejected += 1
-                else:
-                    stage1_passing.append(
-                        Stage1Candidate(
-                            video=yt_video,
-                            channel=yt_channel,
-                            metrics=metrics,
-                            channel_trust_state=stored_channel.trust_state,
+                channel_ids = list({v.channel_id for v in yt_videos})
+                yt_channels_by_id = {}
+                for idx in range(0, len(channel_ids), _YT_BATCH_SIZE):
+                    if quota_used >= quota_budget:
+                        break
+                    batch = channel_ids[idx : idx + _YT_BATCH_SIZE]
+                    fetched_channels = await self._youtube.get_channels(batch)
+                    quota_used += 1
+                    for ch in fetched_channels:
+                        yt_channels_by_id[ch.channel_id] = ch
+
+                now = self._clock()
+                for yt_video in yt_videos:
+                    yt_channel = yt_channels_by_id.get(yt_video.channel_id)
+                    is_seed = yt_video.channel_id in seed_channel_ids
+                    stored_channel = self._repo.upsert_channel(
+                        VideoChannelRecord(
+                            channel_id=yt_video.channel_id,
+                            name=yt_channel.name if yt_channel else yt_video.channel_title,
+                            subscriber_count=yt_channel.subscriber_count if yt_channel else None,
+                            video_count=yt_channel.video_count if yt_channel else None,
+                            published_at=yt_channel.published_at if yt_channel else None,
+                            uploads_playlist_id=(
+                                yt_channel.uploads_playlist_id if yt_channel else None
+                            ),
+                            trust_state="seed" if is_seed else "discovered",
+                            last_fetched_at=now,
+                        )
+                    )
+                    if is_seed and stored_channel.trust_state == "discovered":
+                        self._repo.update_channel_trust_state(stored_channel.channel_id, "seed")
+                        stored_channel = self._repo.get_channel(stored_channel.channel_id) or (
+                            stored_channel
+                        )
+
+                    metrics = compute_stage1_metrics(
+                        yt_video,
+                        yt_channel,
+                        now=now,
+                        preferred_languages=self._preferred_languages,
+                    )
+                    rejection_reasons = check_hard_prefilters(
+                        yt_video,
+                        channel_trust_state=stored_channel.trust_state,
+                        min_duration_seconds=self._min_duration_seconds,
+                    )
+                    discovered_via = discovered_by_id[yt_video.video_id].discovered_via
+                    status = "rejected" if rejection_reasons else "candidate"
+                    if rejection_reasons:
+                        videos_rejected += 1
+                    else:
+                        stage1_passing.append(
+                            Stage1Candidate(
+                                video=yt_video,
+                                channel=yt_channel,
+                                metrics=metrics,
+                                channel_trust_state=stored_channel.trust_state,
+                            )
+                        )
+
+                    self._repo.upsert_video(
+                        VideoRecord(
+                            video_id=yt_video.video_id,
+                            channel_id=stored_channel.channel_id,
+                            title=yt_video.title,
+                            url=yt_video.url,
+                            thumbnail_url=yt_video.thumbnail_url,
+                            published_at=yt_video.published_at,
+                            duration_seconds=yt_video.duration_seconds,
+                            length_bucket=metrics.length_bucket,
+                            language=metrics.language,
+                            views=yt_video.views,
+                            likes=yt_video.likes,
+                            comments=yt_video.comments,
+                            breakout_ratio=metrics.breakout_ratio,
+                            like_ratio=metrics.like_ratio,
+                            comment_ratio=metrics.comment_ratio,
+                            pre_score=metrics.pre_score,
+                            craft_score=None,
+                            experience_mode=None,
+                            topics=(),
+                            slop_flags=(),
+                            pitch=None,
+                            why_notable=None,
+                            discovered_via=discovered_via,
+                            status=status,
+                            discovered_at=now,
+                            scored_at=None,
                         )
                     )
 
-                self._repo.upsert_video(
-                    VideoRecord(
-                        video_id=yt_video.video_id,
-                        channel_id=stored_channel.channel_id,
-                        title=yt_video.title,
-                        url=yt_video.url,
-                        thumbnail_url=yt_video.thumbnail_url,
-                        published_at=yt_video.published_at,
-                        duration_seconds=yt_video.duration_seconds,
-                        length_bucket=metrics.length_bucket,
-                        language=metrics.language,
-                        views=yt_video.views,
-                        likes=yt_video.likes,
-                        comments=yt_video.comments,
-                        breakout_ratio=metrics.breakout_ratio,
-                        like_ratio=metrics.like_ratio,
-                        comment_ratio=metrics.comment_ratio,
-                        pre_score=metrics.pre_score,
-                        craft_score=None,
-                        experience_mode=None,
-                        topics=(),
-                        slop_flags=(),
-                        pitch=None,
-                        why_notable=None,
-                        discovered_via=discovered_via,
-                        status=status,
-                        discovered_at=now,
-                        scored_at=None,
-                    )
-                )
-
             stage1_passed_count = len(stage1_passing)
 
-            # 4. Stage 2: Select top survivors and judge craft with Gemma-4
+            # 4. Stage 2: Select top fresh survivors and judge craft with Gemma-4
             remaining_quota_for_comments = max(0, quota_budget - quota_used)
             survivor_limit = min(llm_budget, remaining_quota_for_comments)
             survivors = select_stage1_survivors(stage1_passing, limit=survivor_limit)
@@ -662,70 +618,93 @@ class VideoDiscoveryService:
                 if quota_used >= quota_budget or videos_scored >= llm_budget:
                     break
                 yt_video = survivor.video
-                yt_channel = survivor.channel
-                metrics = survivor.metrics
-                discovered_via = discovered_by_id[yt_video.video_id].discovered_via
-                try:
-                    comments = await self._youtube.get_top_comments(
-                        yt_video.video_id, max_results=20
-                    )
-                    quota_used += 1
-                    judgement = await judge_video_craft(
-                        self._llm,
-                        yt_video,
-                        yt_channel,
-                        metrics,
-                        comments,
-                    )
-                except UpstreamError as exc:
-                    logger.warning(
-                        "Stage-2 scoring failed for %s: %s", yt_video.video_id, exc.message
-                    )
-                    source_errors.append(f"score:{yt_video.video_id}: {exc.message}")
-                    continue
-
-                scored_now = self._clock()
-                is_slop_rejected = judgement.craft_score < _SLOP_REJECT_SCORE_FLOOR or (
-                    bool(judgement.slop_flags)
-                    and judgement.craft_score < _SLOP_FLAGGED_REJECT_SCORE_FLOOR
-                )
-                final_status = "rejected" if is_slop_rejected else "scored"
-                if is_slop_rejected:
-                    videos_rejected += 1
-                videos_scored += 1
-
-                self._repo.upsert_video(
-                    VideoRecord(
-                        video_id=yt_video.video_id,
-                        channel_id=yt_video.channel_id,
-                        title=yt_video.title,
-                        url=yt_video.url,
-                        thumbnail_url=yt_video.thumbnail_url,
-                        published_at=yt_video.published_at,
-                        duration_seconds=yt_video.duration_seconds,
-                        length_bucket=metrics.length_bucket,
-                        language=judgement.language or metrics.language,
-                        views=yt_video.views,
-                        likes=yt_video.likes,
-                        comments=yt_video.comments,
-                        breakout_ratio=metrics.breakout_ratio,
-                        like_ratio=metrics.like_ratio,
-                        comment_ratio=metrics.comment_ratio,
-                        pre_score=metrics.pre_score,
-                        craft_score=judgement.craft_score,
-                        experience_mode=judgement.experience_mode,
-                        topics=judgement.topics,
-                        slop_flags=judgement.slop_flags,
-                        pitch=judgement.pitch,
-                        why_notable=judgement.why_notable,
-                        discovered_via=discovered_via,
-                        status=final_status,
+                attempted_stage2_ids.add(yt_video.video_id)
+                scored_ok, was_rejected, used_units, score_err = (
+                    await self._score_and_persist_video(
+                        yt_video=yt_video,
+                        yt_channel=survivor.channel,
+                        metrics=survivor.metrics,
+                        discovered_via=discovered_by_id[yt_video.video_id].discovered_via,
                         discovered_at=now,
-                        scored_at=scored_now,
                     )
                 )
-                self._repo.recompute_channel_avg_craft_score(yt_video.channel_id)
-                self._enqueue_hops_from_video(yt_video, judgement, now=scored_now)
+                quota_used += used_units
+                if score_err is not None:
+                    source_errors.append(score_err)
+                    continue
+                if scored_ok:
+                    videos_scored += 1
+                    if was_rejected:
+                        videos_rejected += 1
+
+            # 5. Backlog drain: use leftover LLM & quota budget on top unscored 'candidate' rows
+            remaining_llm = llm_budget - videos_scored
+            remaining_quota = quota_budget - quota_used
+            if remaining_llm > 0 and remaining_quota >= 2:
+                est_meta_batches = (
+                    min(remaining_llm, remaining_quota) + _YT_BATCH_SIZE - 1
+                ) // _YT_BATCH_SIZE
+                backlog_limit = min(remaining_llm, max(0, remaining_quota - est_meta_batches))
+                backlog_items = self._repo.list_unscored_candidates(
+                    limit=backlog_limit,
+                    exclude_video_ids=list(attempted_stage2_ids),
+                )
+                if backlog_items:
+                    backlog_by_id = {item.video.video_id: item for item in backlog_items}
+                    backlog_ids = list(backlog_by_id.keys())
+                    fetched_backlog_by_id: dict[str, YouTubeVideoMeta] = {}
+                    for idx in range(0, len(backlog_ids), _YT_BATCH_SIZE):
+                        if quota_used >= quota_budget:
+                            break
+                        batch = backlog_ids[idx : idx + _YT_BATCH_SIZE]
+                        for fetched_vid in await self._youtube.get_videos(batch):
+                            fetched_backlog_by_id[fetched_vid.video_id] = fetched_vid
+                        quota_used += 1
+
+                    refresh_now = self._clock()
+                    for item in backlog_items:
+                        if quota_used >= quota_budget or videos_scored >= llm_budget:
+                            break
+                        vid = item.video.video_id
+                        yt_video = fetched_backlog_by_id.get(vid)
+                        if yt_video is None:
+                            self._repo.update_video_status(vid, "rejected")
+                            videos_rejected += 1
+                            continue
+
+                        stored_ch = item.channel
+                        yt_channel = YouTubeChannelMeta(
+                            channel_id=stored_ch.channel_id,
+                            name=stored_ch.name,
+                            subscriber_count=stored_ch.subscriber_count,
+                            video_count=stored_ch.video_count,
+                            published_at=stored_ch.published_at,
+                            uploads_playlist_id=stored_ch.uploads_playlist_id,
+                        )
+                        metrics = compute_stage1_metrics(
+                            yt_video,
+                            yt_channel,
+                            now=refresh_now,
+                            preferred_languages=self._preferred_languages,
+                        )
+                        scored_ok, was_rejected, used_units, score_err = (
+                            await self._score_and_persist_video(
+                                yt_video=yt_video,
+                                yt_channel=yt_channel,
+                                metrics=metrics,
+                                discovered_via=item.video.discovered_via,
+                                discovered_at=item.video.discovered_at,
+                            )
+                        )
+                        quota_used += used_units
+                        if score_err is not None:
+                            source_errors.append(score_err)
+                            continue
+                        if scored_ok:
+                            videos_scored += 1
+                            backlog_scored += 1
+                            if was_rejected:
+                                videos_rejected += 1
 
             finished_at = self._clock()
             error_summary = "; ".join(source_errors) if source_errors else None
@@ -751,6 +730,7 @@ class VideoDiscoveryService:
                 youtube_quota_used=quota_used,
                 search_probes_run=search_probes_run,
                 hops_expanded=hops_expanded,
+                backlog_scored=backlog_scored,
                 error=error_summary,
             )
         except Exception as exc:
@@ -763,6 +743,72 @@ class VideoDiscoveryService:
                 error=str(exc),
             )
             raise
+
+    async def _score_and_persist_video(
+        self,
+        *,
+        yt_video: YouTubeVideoMeta,
+        yt_channel: YouTubeChannelMeta | None,
+        metrics: Stage1Metrics,
+        discovered_via: str,
+        discovered_at: datetime,
+    ) -> tuple[bool, bool, int, str | None]:
+        """Fetch top comments, run Gemma-4 craft judge, persist video, and enqueue 2-hop links."""
+        quota_used = 0
+        try:
+            comments = await self._youtube.get_top_comments(yt_video.video_id, max_results=20)
+            quota_used = 1
+            judgement = await judge_video_craft(
+                self._llm,
+                yt_video,
+                yt_channel,
+                metrics,
+                comments,
+            )
+        except UpstreamError as exc:
+            logger.warning("Stage-2 scoring failed for %s: %s", yt_video.video_id, exc.message)
+            return False, False, quota_used, f"score:{yt_video.video_id}: {exc.message}"
+
+        scored_now = self._clock()
+        is_slop_rejected = judgement.craft_score < _SLOP_REJECT_SCORE_FLOOR or (
+            bool(judgement.slop_flags)
+            and judgement.craft_score < _SLOP_FLAGGED_REJECT_SCORE_FLOOR
+        )
+        final_status = "rejected" if is_slop_rejected else "scored"
+
+        self._repo.upsert_video(
+            VideoRecord(
+                video_id=yt_video.video_id,
+                channel_id=yt_video.channel_id,
+                title=yt_video.title,
+                url=yt_video.url,
+                thumbnail_url=yt_video.thumbnail_url,
+                published_at=yt_video.published_at,
+                duration_seconds=yt_video.duration_seconds,
+                length_bucket=metrics.length_bucket,
+                language=judgement.language or metrics.language,
+                views=yt_video.views,
+                likes=yt_video.likes,
+                comments=yt_video.comments,
+                breakout_ratio=metrics.breakout_ratio,
+                like_ratio=metrics.like_ratio,
+                comment_ratio=metrics.comment_ratio,
+                pre_score=metrics.pre_score,
+                craft_score=judgement.craft_score,
+                experience_mode=judgement.experience_mode,
+                topics=judgement.topics,
+                slop_flags=judgement.slop_flags,
+                pitch=judgement.pitch,
+                why_notable=judgement.why_notable,
+                discovered_via=discovered_via,
+                status=final_status,
+                discovered_at=discovered_at,
+                scored_at=scored_now,
+            )
+        )
+        self._repo.recompute_channel_avg_craft_score(yt_video.channel_id)
+        self._enqueue_hops_from_video(yt_video, judgement, now=scored_now)
+        return True, is_slop_rejected, quota_used, None
 
     def _enqueue_hops_from_video(
         self,

@@ -372,7 +372,60 @@ def test_sync_respects_llm_limit(tmp_path: Path) -> None:
     assert resp.status_code == 200
     assert resp.json()["stage1_passed"] == 2
     assert resp.json()["videos_scored"] == 1
+    assert resp.json()["backlog_scored"] == 0
     assert llm.calls == 1
+
+
+def test_sync_drains_unscored_candidate_backlog(tmp_path: Path) -> None:
+    client, yt, llm, repo = _build_sync_harness(tmp_path, daily_llm_limit=10)
+
+    # Run 1 caps LLM judgements to 1 -> leaves 1 unscored 'candidate' in SQLite backlog
+    resp1 = client.post("/api/v1/videos/sync", json={"max_llm_judgements": 1})
+    assert resp1.status_code == 200
+    b1 = resp1.json()
+    assert b1["stage1_passed"] == 2
+    assert b1["videos_scored"] == 1
+    assert b1["backlog_scored"] == 0
+    assert len(repo.list_unscored_candidates(limit=10)) == 1
+
+    # Run 2 discovers 0 new videos, drains the remaining candidate from backlog
+    resp2 = client.post("/api/v1/videos/sync", json={"max_llm_judgements": 5})
+    assert resp2.status_code == 200
+    b2 = resp2.json()
+    assert b2["new_candidates"] == 0
+    assert b2["videos_scored"] == 1
+    assert b2["backlog_scored"] == 1
+    # 1 videos.list batch + 1 commentThreads.list = 2 quota units (0 channels.list!)
+    assert b2["youtube_quota_used"] == 2
+    assert llm.calls == 2
+    assert repo.list_unscored_candidates(limit=10) == []
+
+    # Both scored videos now appear in the feed
+    feed = client.get("/api/v1/videos/feed")
+    assert feed.status_code == 200
+    assert feed.json()["total"] == 2
+
+
+def test_sync_rejects_deleted_backlog_video(tmp_path: Path) -> None:
+    client, yt, llm, repo = _build_sync_harness(tmp_path, daily_llm_limit=10)
+
+    resp1 = client.post("/api/v1/videos/sync", json={"max_llm_judgements": 1})
+    assert resp1.status_code == 200
+    remaining = repo.list_unscored_candidates(limit=10)
+    assert len(remaining) == 1
+    deleted_vid = remaining[0].video.video_id
+
+    # Simulate video becoming deleted/private on YouTube before next sync
+    del yt._videos[deleted_vid]
+
+    resp2 = client.post("/api/v1/videos/sync", json={"max_llm_judgements": 5})
+    assert resp2.status_code == 200
+    assert resp2.json()["videos_scored"] == 0
+    assert resp2.json()["backlog_scored"] == 0
+    assert resp2.json()["videos_rejected"] == 1
+    assert repo.list_unscored_candidates(limit=10) == []
+    stored = repo.get_video(deleted_vid)
+    assert stored is not None and stored.video.status == "rejected"
 
 
 def test_cli_run_sync_prints_json_summary(monkeypatch, capsys) -> None:
@@ -403,6 +456,7 @@ def test_cli_run_sync_prints_json_summary(monkeypatch, capsys) -> None:
             youtube_quota_used=104,
             search_probes_run=1,
             hops_expanded=2,
+            backlog_scored=1,
         )
 
     monkeypatch.setattr("servertools.domains.videos.cli.execute_sync", fake_execute_sync)
@@ -411,6 +465,7 @@ def test_cli_run_sync_prints_json_summary(monkeypatch, capsys) -> None:
     out = json.loads(capsys.readouterr().out)
     assert out["run_id"] == 7
     assert out["videos_scored"] == 2
+    assert out["backlog_scored"] == 1
     assert out["search_probes_run"] == 1
     assert out["hops_expanded"] == 2
     assert captured == {

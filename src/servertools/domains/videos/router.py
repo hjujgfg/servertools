@@ -399,6 +399,7 @@ async def trigger_video_sync(
         new_candidates=outcome.new_candidates,
         stage1_passed=outcome.stage1_passed,
         videos_scored=outcome.videos_scored,
+        backlog_scored=outcome.backlog_scored,
         videos_rejected=outcome.videos_rejected,
         youtube_quota_used=outcome.youtube_quota_used,
         error=outcome.error,

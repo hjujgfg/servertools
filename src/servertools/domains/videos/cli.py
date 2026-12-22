@@ -109,6 +109,7 @@ def run_sync(argv: Sequence[str] | None = None) -> None:
         "new_candidates": outcome.new_candidates,
         "stage1_passed": outcome.stage1_passed,
         "videos_scored": outcome.videos_scored,
+        "backlog_scored": outcome.backlog_scored,
         "videos_rejected": outcome.videos_rejected,
         "youtube_quota_used": outcome.youtube_quota_used,
         "source_errors": list(outcome.source_errors),

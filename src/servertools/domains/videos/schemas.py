@@ -155,6 +155,7 @@ class VideoSyncResponse(BaseModel):
     new_candidates: int
     stage1_passed: int
     videos_scored: int
+    backlog_scored: int = 0
     videos_rejected: int
     youtube_quota_used: int
     error: str | None = None

@@ -8,7 +8,8 @@ from servertools.core.config import Settings, get_settings
 from servertools.core.llm import DeepInfraClient
 from servertools.domains.videos.clients import (
     HnDiscoveryClient,
-    RedditDiscoveryClient,
+    LemmyDiscoveryClient,
+    LobstersDiscoveryClient,
     YouTubeDataClient,
     YouTubeRssClient,
 )
@@ -26,6 +27,7 @@ from servertools.domains.videos.schemas import (
     DiscoverySourceDeleteResponse,
     DiscoverySourceKind,
     DiscoverySourceResponse,
+    DiscoverySourceSeedResponse,
     ExperienceMode,
     FeedbackState,
     LengthBucket,
@@ -59,14 +61,16 @@ async def get_video_service(
             http_client=http_client,
         )
         rss_client = YouTubeRssClient(http_client=http_client)
-        reddit_client = RedditDiscoveryClient(http_client=http_client)
+        lemmy_client = LemmyDiscoveryClient(http_client=http_client)
+        lobsters_client = LobstersDiscoveryClient(http_client=http_client)
         hn_client = HnDiscoveryClient(http_client=http_client)
         yield VideoDiscoveryService(
             repository=repo,
             youtube_client=yt_client,
             llm_client=llm_client,
             rss_client=rss_client,
-            reddit_client=reddit_client,
+            lemmy_client=lemmy_client,
+            lobsters_client=lobsters_client,
             hn_client=hn_client,
             preferred_languages=settings.preferred_video_languages,
             min_duration_seconds=settings.videos_min_duration_seconds,
@@ -358,6 +362,17 @@ def add_discovery_source(
 ) -> DiscoverySourceResponse:
     record, created = service.add_source(kind=body.kind, value=body.value, enabled=body.enabled)
     return _to_source_response(record, created=created)
+
+
+@router.post(
+    "/sources/seed",
+    response_model=DiscoverySourceSeedResponse,
+)
+def seed_default_discovery_sources(
+    service: Annotated[VideoDiscoveryService, Depends(get_video_service)],
+) -> DiscoverySourceSeedResponse:
+    added = service.seed_default_sources()
+    return DiscoverySourceSeedResponse(added=added)
 
 
 @router.delete(

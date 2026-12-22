@@ -57,21 +57,29 @@ class FakeRssClient:
         return list(self._by_channel.get(channel_id, []))
 
 
-class FakeRedditClient:
+class FakeLemmyClient:
     def __init__(
         self,
-        by_sub: dict[str, list[DiscoveredCandidate]],
-        failing_subs: set[str] | None = None,
+        by_community: dict[str, list[DiscoveredCandidate]],
+        failing_communities: set[str] | None = None,
     ) -> None:
-        self._by_sub = by_sub
-        self._failing_subs = failing_subs or set()
+        self._by_community = by_community
+        self._failing_communities = failing_communities or set()
 
-    async def fetch_subreddit_videos(
-        self, subreddit: str, *, limit: int = 50
+    async def fetch_community_videos(
+        self, community: str, *, limit: int = 40
     ) -> list[DiscoveredCandidate]:
-        if subreddit in self._failing_subs:
-            raise UpstreamError(f"Reddit r/{subreddit} HTTP 503")
-        return list(self._by_sub.get(subreddit, []))[:limit]
+        if community in self._failing_communities:
+            raise UpstreamError(f"Lemmy {community} HTTP 503")
+        return list(self._by_community.get(community, []))[:limit]
+
+
+class FakeLobstersClient:
+    def __init__(self, candidates: list[DiscoveredCandidate]) -> None:
+        self._candidates = candidates
+
+    async def fetch_videos(self, *, min_score: int = 5) -> list[DiscoveredCandidate]:
+        return list(self._candidates)
 
 
 class FakeHnClient:
@@ -114,8 +122,9 @@ def _build_sync_harness(
     db_file = tmp_path / "sync.db"
     repo = SqliteVideoRepository(db_file)
     repo.add_source(kind="seed_channel", value="UC_seed_01")
-    repo.add_source(kind="subreddit", value="mealtimevideos")
-    repo.add_source(kind="subreddit", value="flakysub")
+    repo.add_source(kind="lemmy", value="mealtimevideos@lemmy.world")
+    repo.add_source(kind="lemmy", value="flakycomm@lemmy.world")
+    repo.add_source(kind="lobsters", value="5")
     repo.add_source(kind="hn", value="30")
 
     videos = {
@@ -197,17 +206,22 @@ def _build_sync_harness(
             "UC_seed_01": [DiscoveredCandidate(video_id="seedVid0001", discovered_via="seed_rss")],
         }
     )
-    reddit = FakeRedditClient(
+    lemmy = FakeLemmyClient(
         {
-            "mealtimevideos": [
+            "mealtimevideos@lemmy.world": [
                 DiscoveredCandidate(
                     video_id="gemVid00001",
-                    discovered_via="reddit:r/mealtimevideos",
+                    discovered_via="lemmy:mealtimevideos@lemmy.world",
                     score_hint=340,
                 )
             ],
         },
-        failing_subs={"flakysub"},
+        failing_communities={"flakycomm@lemmy.world"},
+    )
+    lobsters = FakeLobstersClient(
+        [
+            DiscoveredCandidate(video_id="gemVid00001", discovered_via="lobsters", score_hint=25),
+        ]
     )
     hn = FakeHnClient(
         [
@@ -243,7 +257,8 @@ def _build_sync_harness(
         youtube_client=yt,
         llm_client=llm,
         rss_client=rss,
-        reddit_client=reddit,
+        lemmy_client=lemmy,
+        lobsters_client=lobsters,
         hn_client=hn,
         daily_quota_budget=daily_quota_budget,
         daily_llm_limit=daily_llm_limit,
@@ -275,31 +290,36 @@ def test_sources_crud_endpoints(tmp_path: Path) -> None:
     # First GET seeds defaults automatically when empty
     initial = client.get("/api/v1/videos/sources")
     assert initial.status_code == 200
-    assert len(initial.json()) >= 10
+    assert len(initial.json()) >= 15
 
-    # Add subreddit with leading r/ gets normalized and deduplicated
+    # Explicit POST /sources/seed is idempotent (0 newly added since already seeded)
+    seeded = client.post("/api/v1/videos/sources/seed")
+    assert seeded.status_code == 200
+    assert seeded.json() == {"added": 0}
+
+    # Add Lemmy community with leading c/ gets normalized with default instance & deduplicated
     r1 = client.post(
         "/api/v1/videos/sources",
-        json={"kind": "subreddit", "value": "r/EngineeringPorn"},
+        json={"kind": "lemmy", "value": "c/EngineeringPorn"},
     )
     assert r1.status_code == 200
-    assert r1.json()["value"] == "EngineeringPorn"
+    assert r1.json()["value"] == "EngineeringPorn@lemmy.world"
     assert r1.json()["created"] is True
     src_id = r1.json()["id"]
 
     r_dup = client.post(
         "/api/v1/videos/sources",
-        json={"kind": "subreddit", "value": "engineeringporn"},
+        json={"kind": "lemmy", "value": "engineeringporn@lemmy.world"},
     )
     assert r_dup.status_code == 200
     assert r_dup.json()["created"] is False
 
-    # Invalid HN value returns 400
-    bad_hn = client.post(
+    # Invalid Lobste.rs value returns 400
+    bad_lob = client.post(
         "/api/v1/videos/sources",
-        json={"kind": "hn", "value": "not-a-number"},
+        json={"kind": "lobsters", "value": "not-a-number"},
     )
-    assert bad_hn.status_code == 400
+    assert bad_lob.status_code == 400
 
     # Delete source
     deleted = client.delete(f"/api/v1/videos/sources/{src_id}")
@@ -317,9 +337,9 @@ def test_sync_pipeline_and_stats_end_to_end(tmp_path: Path) -> None:
     resp = client.post("/api/v1/videos/sync", json={"max_llm_judgements": 10})
     assert resp.status_code == 200
     body = resp.json()
-    assert body["sources_polled"] == 3
+    assert body["sources_polled"] == 4
     assert len(body["source_errors"]) == 1
-    assert "flakysub" in body["source_errors"][0]
+    assert "flakycomm" in body["source_errors"][0]
     assert body["candidates_found"] == 3
     assert body["new_candidates"] == 3
     assert body["stage1_passed"] == 2
@@ -438,10 +458,12 @@ def test_cli_run_sync_prints_json_summary(monkeypatch, capsys) -> None:
         max_quota_units: int | None = None,
         max_llm_judgements: int | None = None,
         max_search_probes: int | None = None,
+        seed_defaults: bool = False,
     ) -> SyncOutcome:
         captured["max_quota_units"] = max_quota_units
         captured["max_llm_judgements"] = max_llm_judgements
         captured["max_search_probes"] = max_search_probes
+        captured["seed_defaults"] = seed_defaults
         return SyncOutcome(
             run_id=7,
             started_at=now,
@@ -460,7 +482,9 @@ def test_cli_run_sync_prints_json_summary(monkeypatch, capsys) -> None:
         )
 
     monkeypatch.setattr("servertools.domains.videos.cli.execute_sync", fake_execute_sync)
-    run_sync(["--max-quota", "500", "--max-llm", "10", "--max-search-probes", "2"])
+    run_sync(
+        ["--max-quota", "500", "--max-llm", "10", "--max-search-probes", "2", "--seed-defaults"]
+    )
 
     out = json.loads(capsys.readouterr().out)
     assert out["run_id"] == 7
@@ -472,4 +496,5 @@ def test_cli_run_sync_prints_json_summary(monkeypatch, capsys) -> None:
         "max_quota_units": 500,
         "max_llm_judgements": 10,
         "max_search_probes": 2,
+        "seed_defaults": True,
     }

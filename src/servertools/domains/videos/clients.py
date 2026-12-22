@@ -13,9 +13,9 @@ from servertools.core.exceptions import DomainError, UpstreamError
 
 _YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
 _YOUTUBE_RSS_URL = "https://www.youtube.com/feeds/videos.xml"
-_REDDIT_BASE_URL = "https://www.reddit.com"
+_LEMMY_DEFAULT_INSTANCE = "lemmy.world"
+_LOBSTERS_BASE_URL = "https://lobste.rs"
 _HN_ALGOLIA_URL = "https://hn.algolia.com/api/v1/search_by_date"
-_REDDIT_USER_AGENT = "servertools:videos-discovery/0.1 (personal anti-slop feed)"
 _ATOM_NS = "{http://www.w3.org/2005/Atom}"
 _YT_NS = "{http://www.youtube.com/xml/schemas/2015}"
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -571,10 +571,14 @@ class YouTubeRssDiscoveryClient(Protocol):
     async def fetch_channel_videos(self, channel_id: str) -> list[DiscoveredCandidate]: ...
 
 
-class RedditDiscoveryProtocol(Protocol):
-    async def fetch_subreddit_videos(
-        self, subreddit: str, *, limit: int = 50
+class LemmyDiscoveryProtocol(Protocol):
+    async def fetch_community_videos(
+        self, community: str, *, limit: int = 40
     ) -> list[DiscoveredCandidate]: ...
+
+
+class LobstersDiscoveryProtocol(Protocol):
+    async def fetch_videos(self, *, min_score: int = 5) -> list[DiscoveredCandidate]: ...
 
 
 class HnDiscoveryProtocol(Protocol):
@@ -651,80 +655,80 @@ def parse_youtube_rss_xml(
     return results
 
 
-def _normalize_subreddit(subreddit: str) -> str:
-    clean = subreddit.strip()
-    if clean.lower().startswith("/r/"):
+def parse_lemmy_community_ref(raw: str) -> tuple[str, str]:
+    """Parse 'mealtimevideos' or 'c/mealtimevideos@lemmy.world' into (community, instance)."""
+    clean = raw.strip()
+    if clean.lower().startswith("/c/"):
         clean = clean[3:]
-    elif clean.lower().startswith("r/"):
+    elif clean.lower().startswith("c/"):
         clean = clean[2:]
-    return clean.strip("/")
+    clean = clean.strip("/")
+    if "@" in clean:
+        comm, instance = clean.split("@", 1)
+        return comm.strip(), (instance.strip().lower() or _LEMMY_DEFAULT_INSTANCE)
+    return clean, _LEMMY_DEFAULT_INSTANCE
 
 
-def parse_reddit_json(payload: dict[str, Any], *, subreddit: str) -> list[DiscoveredCandidate]:
-    """Extract YouTube video candidates from a Reddit listing JSON payload."""
-    clean_sub = _normalize_subreddit(subreddit)
-    discovered_via = f"reddit:r/{clean_sub}"
-    children = payload.get("data", {}).get("children")
-    if not isinstance(children, list):
+def parse_lemmy_posts(
+    payload: dict[str, Any], *, community: str, instance: str = _LEMMY_DEFAULT_INSTANCE
+) -> list[DiscoveredCandidate]:
+    """Extract YouTube video candidates from a Lemmy v3 /post/list JSON response."""
+    posts = payload.get("posts")
+    if not isinstance(posts, list):
         return []
 
+    discovered_via = f"lemmy:{community}@{instance}"
     by_id: dict[str, DiscoveredCandidate] = {}
-    for child in children:
-        if not isinstance(child, dict):
+    for entry in posts:
+        if not isinstance(entry, dict):
             continue
-        post = child.get("data")
-        if not isinstance(post, dict) or post.get("stickied"):
+        post = entry.get("post")
+        if not isinstance(post, dict):
             continue
-        title = str(post.get("title") or "").strip() or None
-        ups = _safe_int(post.get("ups"), default=0)
-        blob_parts = [
-            str(post.get("url") or ""),
-            str(post.get("url_overridden_by_dest") or ""),
-            str(post.get("selftext") or ""),
-        ]
-        for vid in extract_youtube_video_ids_from_text(" ".join(blob_parts)):
+        if post.get("removed") or post.get("deleted") or post.get("featured_community"):
+            continue
+        counts = entry.get("counts") or {}
+        score = _safe_int(counts.get("score"), default=0) if isinstance(counts, dict) else 0
+        title = str(post.get("name") or "").strip() or None
+        blob = f"{post.get('url') or ''} {post.get('body') or ''}"
+        for vid in extract_youtube_video_ids_from_text(blob):
             existing = by_id.get(vid)
-            if existing is None or (existing.score_hint or 0) < ups:
+            if existing is None or (existing.score_hint or 0) < score:
                 by_id[vid] = DiscoveredCandidate(
                     video_id=vid,
                     discovered_via=discovered_via,
                     title_hint=title,
-                    score_hint=ups,
+                    score_hint=score,
                 )
     return list(by_id.values())
 
 
-def parse_reddit_rss_xml(xml_text: str, *, subreddit: str) -> list[DiscoveredCandidate]:
-    """Extract YouTube video candidates from a Reddit Atom RSS feed."""
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
-        raise UpstreamError("Failed to parse Reddit RSS XML") from exc
+def parse_lobsters_stories(
+    stories: Any, *, min_score: int = 5
+) -> list[DiscoveredCandidate]:
+    """Extract YouTube video candidates from a Lobste.rs JSON listing."""
+    if not isinstance(stories, list):
+        return []
 
-    clean_sub = _normalize_subreddit(subreddit)
-    discovered_via = f"reddit:r/{clean_sub}"
-    seen: set[str] = set()
-    results: list[DiscoveredCandidate] = []
-    for entry in root.findall(f"{_ATOM_NS}entry"):
-        title_el = entry.find(f"{_ATOM_NS}title")
-        title = (title_el.text or "").strip() if title_el is not None else None
-        content_el = entry.find(f"{_ATOM_NS}content")
-        content_text = (content_el.text or "") if content_el is not None else ""
-        link_el = entry.find(f"{_ATOM_NS}link")
-        link_href = link_el.attrib.get("href", "") if link_el is not None else ""
-
-        for vid in extract_youtube_video_ids_from_text(f"{link_href} {content_text}"):
-            if vid in seen:
-                continue
-            seen.add(vid)
-            results.append(
-                DiscoveredCandidate(
+    by_id: dict[str, DiscoveredCandidate] = {}
+    for story in stories:
+        if not isinstance(story, dict):
+            continue
+        score = _safe_int(story.get("score"), default=0)
+        if score < min_score:
+            continue
+        title = str(story.get("title") or "").strip() or None
+        blob = f"{story.get('url') or ''} {story.get('description') or ''}"
+        for vid in extract_youtube_video_ids_from_text(blob):
+            existing = by_id.get(vid)
+            if existing is None or (existing.score_hint or 0) < score:
+                by_id[vid] = DiscoveredCandidate(
                     video_id=vid,
-                    discovered_via=discovered_via,
-                    title_hint=title or None,
+                    discovered_via="lobsters",
+                    title_hint=title,
+                    score_hint=score,
                 )
-            )
-    return results
+    return list(by_id.values())
 
 
 def parse_hn_hits(
@@ -781,63 +785,76 @@ class YouTubeRssClient:
         return parse_youtube_rss_xml(response.text, discovered_via="seed_rss")
 
 
-class RedditDiscoveryClient:
-    """Zero-quota Reddit YouTube link discovery client with JSON + RSS fallback."""
+class LemmyDiscoveryClient:
+    """Open Lemmy v3 API client for community-curated YouTube links (zero auth)."""
 
     def __init__(self, http_client: httpx.AsyncClient) -> None:
         self._http = http_client
 
-    async def fetch_subreddit_videos(
-        self, subreddit: str, *, limit: int = 50
+    async def fetch_community_videos(
+        self, community: str, *, limit: int = 40
     ) -> list[DiscoveredCandidate]:
-        clean_sub = _normalize_subreddit(subreddit)
-        if not clean_sub:
+        comm_name, instance = parse_lemmy_community_ref(community)
+        if not comm_name:
             return []
 
-        clamped = max(1, min(limit, 100))
-        headers = {"User-Agent": _REDDIT_USER_AGENT, "Accept": "application/json"}
-        json_url = f"{_REDDIT_BASE_URL}/r/{clean_sub}/hot.json"
-
+        clamped = max(1, min(limit, 50))
+        url = f"https://{instance}/api/v3/post/list"
         try:
-            response = await self._http.get(json_url, params={"limit": clamped}, headers=headers)
+            response = await self._http.get(
+                url,
+                params={"community_name": comm_name, "sort": "Hot", "limit": clamped},
+                headers={"User-Agent": "servertools/0.1"},
+            )
         except httpx.HTTPError as exc:
-            raise UpstreamError(f"Reddit request failed ({type(exc).__name__})") from exc
-
-        if response.status_code in {403, 429}:
-            return await self._fetch_rss_fallback(clean_sub, limit=clamped)
+            raise UpstreamError(f"Lemmy request failed ({type(exc).__name__})") from exc
 
         if response.is_error:
             raise UpstreamError(
-                f"Reddit r/{clean_sub} request failed with HTTP {response.status_code}"
+                f"Lemmy {comm_name}@{instance} request failed with HTTP {response.status_code}"
             )
 
         try:
             payload = response.json()
         except ValueError as exc:
-            raise UpstreamError(f"Reddit r/{clean_sub} returned invalid JSON") from exc
+            raise UpstreamError(f"Lemmy {comm_name}@{instance} returned invalid JSON") from exc
 
         if not isinstance(payload, dict):
-            raise UpstreamError(f"Reddit r/{clean_sub} returned unexpected payload")
-        return parse_reddit_json(payload, subreddit=clean_sub)
+            raise UpstreamError(f"Lemmy {comm_name}@{instance} returned unexpected payload")
+        return parse_lemmy_posts(payload, community=comm_name, instance=instance)
 
-    async def _fetch_rss_fallback(
-        self, clean_sub: str, *, limit: int
-    ) -> list[DiscoveredCandidate]:
-        rss_url = f"{_REDDIT_BASE_URL}/r/{clean_sub}/.rss"
-        try:
-            response = await self._http.get(
-                rss_url,
-                params={"limit": limit},
-                headers={"User-Agent": _REDDIT_USER_AGENT},
-            )
-        except httpx.HTTPError as exc:
-            raise UpstreamError(f"Reddit RSS fallback failed ({type(exc).__name__})") from exc
 
-        if response.is_error:
-            raise UpstreamError(
-                f"Reddit r/{clean_sub} RSS fallback failed with HTTP {response.status_code}"
-            )
-        return parse_reddit_rss_xml(response.text, subreddit=clean_sub)
+class LobstersDiscoveryClient:
+    """Lobste.rs JSON API client (/t/video.json + /hottest.json) for technical deep dives."""
+
+    def __init__(self, http_client: httpx.AsyncClient) -> None:
+        self._http = http_client
+
+    async def fetch_videos(self, *, min_score: int = 5) -> list[DiscoveredCandidate]:
+        by_id: dict[str, DiscoveredCandidate] = {}
+        for path in ("/t/video.json", "/hottest.json"):
+            try:
+                response = await self._http.get(
+                    f"{_LOBSTERS_BASE_URL}{path}",
+                    headers={"User-Agent": "servertools/0.1"},
+                )
+            except httpx.HTTPError as exc:
+                raise UpstreamError(f"Lobste.rs request failed ({type(exc).__name__})") from exc
+
+            if response.is_error:
+                raise UpstreamError(f"Lobste.rs {path} failed with HTTP {response.status_code}")
+
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise UpstreamError(f"Lobste.rs {path} returned invalid JSON") from exc
+
+            for cand in parse_lobsters_stories(payload, min_score=min_score):
+                existing = by_id.get(cand.video_id)
+                if existing is None or (existing.score_hint or 0) < (cand.score_hint or 0):
+                    by_id[cand.video_id] = cand
+
+        return list(by_id.values())
 
 
 class HnDiscoveryClient:

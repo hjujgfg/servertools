@@ -186,12 +186,20 @@ def test_list_feed_filters_and_exclusions(tmp_path: Path) -> None:
     assert items_all[0].feedback.state == "watched"
 
 
-def test_seed_default_sources_is_idempotent(tmp_path: Path) -> None:
-    repo = SqliteVideoRepository(tmp_path / "videos.db")
-    first = repo.seed_default_sources()
-    second = repo.seed_default_sources()
+def test_seed_default_sources_is_idempotent_and_prunes_legacy_subreddits(tmp_path: Path) -> None:
+    db_file = tmp_path / "videos.db"
+    repo = SqliteVideoRepository(db_file)
+    # Insert a legacy subreddit row and re-initialize repository -> should be pruned cleanly
+    repo.add_source(kind="subreddit", value="mealtimevideos")
+    repo2 = SqliteVideoRepository(db_file)
+    assert repo2.list_sources() == []
+
+    first = repo2.seed_default_sources()
+    second = repo2.seed_default_sources()
     assert first > 0
     assert second == 0
-    sources = repo.list_sources(enabled_only=True)
+    sources = repo2.list_sources(enabled_only=True)
     assert len(sources) == first
-    assert any(s.kind == "subreddit" and s.value == "mealtimevideos" for s in sources)
+    assert any(s.kind == "lemmy" and s.value == "mealtimevideos@lemmy.world" for s in sources)
+    assert any(s.kind == "lobsters" and s.value == "5" for s in sources)
+    assert sum(1 for s in sources if s.kind == "seed_channel") >= 10

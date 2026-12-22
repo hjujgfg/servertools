@@ -6,12 +6,14 @@ import pytest
 from servertools.core.exceptions import UpstreamError
 from servertools.domains.videos.clients import (
     HnDiscoveryClient,
-    RedditDiscoveryClient,
+    LemmyDiscoveryClient,
+    LobstersDiscoveryClient,
     YouTubeRssClient,
     extract_youtube_video_ids_from_text,
     parse_hn_hits,
-    parse_reddit_json,
-    parse_reddit_rss_xml,
+    parse_lemmy_community_ref,
+    parse_lemmy_posts,
+    parse_lobsters_stories,
     parse_youtube_rss_xml,
 )
 
@@ -30,20 +32,6 @@ _SAMPLE_YT_RSS = """<?xml version="1.0" encoding="UTF-8"?>
   <entry>
     <yt:videoId>bad</yt:videoId>
     <title>Invalid ID</title>
-  </entry>
-</feed>
-"""
-
-_SAMPLE_REDDIT_RSS = """<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom">
-  <entry>
-    <title>Deep dive into undersea cables [34:12]</title>
-    <link href="https://www.reddit.com/r/mealtimevideos/comments/1/deep_dive/"/>
-    <content type="html">&lt;a href="https://www.youtube.com/watch?v=abc_DEF-123&amp;amp;t=10"&gt;link&lt;/a&gt;</content>
-  </entry>
-  <entry>
-    <title>Non-youtube post</title>
-    <content type="html">&lt;a href="https://example.com/article"&gt;article&lt;/a&gt;</content>
   </entry>
 </feed>
 """
@@ -84,71 +72,143 @@ def test_youtube_rss_client_fetches_channel() -> None:
     asyncio.run(_run())
 
 
-def test_parse_reddit_json_skips_stickied_and_dedupes() -> None:
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("mealtimevideos", ("mealtimevideos", "lemmy.world")),
+        ("c/documentaries@lemmy.ml", ("documentaries", "lemmy.ml")),
+        ("/c/VideoEssays@LEMMY.WORLD", ("VideoEssays", "lemmy.world")),
+    ],
+)
+def test_parse_lemmy_community_ref(raw: str, expected: tuple[str, str]) -> None:
+    assert parse_lemmy_community_ref(raw) == expected
+
+
+def test_parse_lemmy_posts_skips_removed_and_featured() -> None:
     payload = {
-        "data": {
-            "children": [
-                {
-                    "data": {
-                        "stickied": True,
-                        "title": "Pinned rules",
-                        "url": "https://youtu.be/pinned12345",
-                        "ups": 999,
-                    }
+        "posts": [
+            {
+                "post": {
+                    "name": "Pinned community rules",
+                    "url": "https://youtu.be/pinned12345",
+                    "featured_community": True,
+                    "removed": False,
+                    "deleted": False,
                 },
-                {
-                    "data": {
-                        "stickied": False,
-                        "title": "Great doc",
-                        "url": "https://www.youtube.com/watch?v=gem12345678",
-                        "ups": 420,
-                    }
+                "counts": {"score": 999},
+            },
+            {
+                "post": {
+                    "name": "Removed spam",
+                    "url": "https://youtu.be/removed1234",
+                    "removed": True,
                 },
-                {
-                    "data": {
-                        "stickied": False,
-                        "title": "Text post citing video",
-                        "url": "https://www.reddit.com/r/videoessay/comments/2/",
-                        "selftext": "Check out https://youtu.be/gem22345678",
-                        "ups": 85,
-                    }
+                "counts": {"score": 100},
+            },
+            {
+                "post": {
+                    "name": "Bronze Age Collapse doc",
+                    "url": "https://www.youtube.com/watch?v=gem12345678",
+                    "body": "",
                 },
-            ]
-        }
+                "counts": {"score": 42},
+            },
+            {
+                "post": {
+                    "name": "Discussion referencing essay",
+                    "url": None,
+                    "body": "Watch https://youtu.be/gem22345678 for the full story",
+                },
+                "counts": {"score": 15},
+            },
+        ]
     }
-    cands = parse_reddit_json(payload, subreddit="r/videoessay")
-    assert {c.video_id for c in cands} == {"gem12345678", "gem22345678"}
-    assert all(c.discovered_via == "reddit:r/videoessay" for c in cands)
+    cands = parse_lemmy_posts(payload, community="documentaries", instance="lemmy.world")
     by_id = {c.video_id: c for c in cands}
-    assert by_id["gem12345678"].score_hint == 420
+    assert set(by_id) == {"gem12345678", "gem22345678"}
+    assert by_id["gem12345678"].discovered_via == "lemmy:documentaries@lemmy.world"
+    assert by_id["gem12345678"].score_hint == 42
 
 
-def test_reddit_client_falls_back_to_rss_on_403() -> None:
-    seen_paths: list[str] = []
-
+def test_lemmy_discovery_client_fetches_custom_instance() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        seen_paths.append(request.url.path)
-        assert "servertools:videos-discovery" in request.headers.get("user-agent", "")
-        if request.url.path.endswith(".json"):
-            return httpx.Response(403, text="Blocked")
-        if request.url.path.endswith(".rss"):
-            return httpx.Response(200, text=_SAMPLE_REDDIT_RSS)
-        return httpx.Response(404)
+        assert request.url.host == "lemmy.ml"
+        assert request.url.path == "/api/v3/post/list"
+        assert request.url.params.get("community_name") == "videoessays"
+        return httpx.Response(
+            200,
+            json={
+                "posts": [
+                    {
+                        "post": {
+                            "name": "Persian Wind Tower",
+                            "url": "https://youtu.be/abc_DEF-123",
+                        },
+                        "counts": {"score": 18},
+                    }
+                ]
+            },
+        )
 
     async def _run() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-            client = RedditDiscoveryClient(http_client=http)
-            cands = await client.fetch_subreddit_videos("mealtimevideos", limit=25)
-        assert seen_paths == ["/r/mealtimevideos/hot.json", "/r/mealtimevideos/.rss"]
-        assert [c.video_id for c in cands] == ["abc_DEF-123"]
-        assert cands[0].discovered_via == "reddit:r/mealtimevideos"
+            client = LemmyDiscoveryClient(http_client=http)
+            cands = await client.fetch_community_videos("c/videoessays@lemmy.ml", limit=20)
+        assert len(cands) == 1
+        assert cands[0].video_id == "abc_DEF-123"
+        assert cands[0].discovered_via == "lemmy:videoessays@lemmy.ml"
 
     asyncio.run(_run())
 
 
-def test_parse_reddit_rss_xml_invalid_raises() -> None:
-    with pytest.raises(UpstreamError, match="Reddit RSS XML"):
-        parse_reddit_rss_xml("<bad", subreddit="mealtimevideos")
+def test_lobsters_discovery_client_filters_score_and_dedupes() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/t/video.json":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "title": "How I made a custom game engine",
+                        "url": "https://www.youtube.com/watch?v=lob12345678",
+                        "score": 20,
+                    },
+                    {
+                        "title": "Low score video",
+                        "url": "https://youtu.be/low12345678",
+                        "score": 2,
+                    },
+                ],
+            )
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "title": "Duplicate higher score",
+                    "url": "https://youtu.be/lob12345678",
+                    "score": 35,
+                },
+                {
+                    "title": "Kernel debugging deep dive",
+                    "url": "https://www.youtube.com/watch?v=lob22345678",
+                    "score": 14,
+                },
+            ],
+        )
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = LobstersDiscoveryClient(http_client=http)
+            cands = await client.fetch_videos(min_score=5)
+        by_id = {c.video_id: c for c in cands}
+        assert set(by_id) == {"lob12345678", "lob22345678"}
+        assert by_id["lob12345678"].score_hint == 35
+        assert by_id["lob12345678"].discovered_via == "lobsters"
+
+    asyncio.run(_run())
+
+
+def test_parse_lobsters_stories_handles_non_list() -> None:
+    assert parse_lobsters_stories({}) == []
 
 
 def test_hn_discovery_client_filters_points_and_dedupes() -> None:

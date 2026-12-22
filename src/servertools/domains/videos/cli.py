@@ -10,7 +10,8 @@ from servertools.core.config import Settings, get_settings
 from servertools.core.llm import DeepInfraClient
 from servertools.domains.videos.clients import (
     HnDiscoveryClient,
-    RedditDiscoveryClient,
+    LemmyDiscoveryClient,
+    LobstersDiscoveryClient,
     YouTubeDataClient,
     YouTubeRssClient,
 )
@@ -33,8 +34,11 @@ async def execute_sync(
     max_quota_units: int | None = None,
     max_llm_judgements: int | None = None,
     max_search_probes: int | None = None,
+    seed_defaults: bool = False,
 ) -> SyncOutcome:
     repo = SqliteVideoRepository(settings.db_path)
+    if seed_defaults:
+        repo.seed_default_sources()
     async with httpx.AsyncClient(timeout=20.0) as http_client:
         service = VideoDiscoveryService(
             repository=repo,
@@ -47,7 +51,8 @@ async def execute_sync(
                 http_client=http_client,
             ),
             rss_client=YouTubeRssClient(http_client=http_client),
-            reddit_client=RedditDiscoveryClient(http_client=http_client),
+            lemmy_client=LemmyDiscoveryClient(http_client=http_client),
+            lobsters_client=LobstersDiscoveryClient(http_client=http_client),
             hn_client=HnDiscoveryClient(http_client=http_client),
             preferred_languages=settings.preferred_video_languages,
             min_duration_seconds=settings.videos_min_duration_seconds,
@@ -85,6 +90,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional per-run cap on rotating search.list probes (100 quota units each)",
     )
+    parser.add_argument(
+        "--seed-defaults",
+        action="store_true",
+        help="Idempotently add any new default discovery sources before syncing",
+    )
     return parser
 
 
@@ -98,6 +108,7 @@ def run_sync(argv: Sequence[str] | None = None) -> None:
             max_quota_units=args.max_quota,
             max_llm_judgements=args.max_llm,
             max_search_probes=args.max_search_probes,
+            seed_defaults=args.seed_defaults,
         )
     )
     summary = {

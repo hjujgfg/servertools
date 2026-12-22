@@ -104,21 +104,29 @@ CREATE TABLE IF NOT EXISTS video_picks (
 );
 CREATE INDEX IF NOT EXISTS idx_video_picks_picked_at
     ON video_picks(picked_at DESC);
+
+DELETE FROM discovery_sources WHERE kind = 'subreddit';
 """
 
 DEFAULT_DISCOVERY_SOURCES: tuple[tuple[str, str], ...] = (
-    ("subreddit", "mealtimevideos"),
-    ("subreddit", "documentaries"),
-    ("subreddit", "videoessay"),
-    ("subreddit", "curiousvideos"),
-    ("subreddit", "obscuremedia"),
-    ("subreddit", "cybersecurity"),
-    ("subreddit", "longform"),
+    ("lemmy", "mealtimevideos@lemmy.world"),
+    ("lemmy", "documentaries@lemmy.world"),
+    ("lemmy", "videoessays@lemmy.world"),
+    ("lemmy", "videos@lemmy.world"),
+    ("lemmy", "cybersecurity@lemmy.world"),
+    ("lobsters", "5"),
     ("hn", "30"),
     ("seed_channel", "UCRcgy6GzDeccI7dkbbBna3Q"),  # LEMMiNO
     ("seed_channel", "UCODHrzPMGbNv67e84WDZhQQ"),  # fern
     ("seed_channel", "UCNXvmGafmrtJ7VPSqjRRbwg"),  # Scary Interesting
     ("seed_channel", "UCCsREoj8rSRkEvxWqxr74rQ"),  # Cybernews
+    ("seed_channel", "UC9PIn6-XuRKZ5HmYeu46AIw"),  # Barely Sociable
+    ("seed_channel", "UCSPLhwvj0gBufjDRzSQb3GQ"),  # BobbyBroccoli
+    ("seed_channel", "UCMOqf8ab-42UUQIdVoKwjlQ"),  # Practical Engineering
+    ("seed_channel", "UCtYKe7-XbaDjpUwcU5x0bLg"),  # neo
+    ("seed_channel", "UCpFFItkfZz1qz5PpHpqzYBw"),  # Nexpo
+    ("seed_channel", "UClcE-kVhqyiHCcjYwcpfj9w"),  # LiveOverflow
+    ("seed_channel", "UCyjf5CxCNEc9ALYlalBiKDQ"),  # GEO (ru)
     ("search_query", "cybersecurity documentary investigation"),
     ("search_query", "engineering disaster deep dive"),
     ("search_query", "internet mystery documentary"),

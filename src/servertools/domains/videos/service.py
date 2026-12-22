@@ -9,7 +9,8 @@ from servertools.core.llm import LLMClient
 from servertools.domains.videos.clients import (
     DiscoveredCandidate,
     HnDiscoveryProtocol,
-    RedditDiscoveryProtocol,
+    LemmyDiscoveryProtocol,
+    LobstersDiscoveryProtocol,
     YouTubeChannelMeta,
     YouTubeClient,
     YouTubeRssDiscoveryClient,
@@ -17,6 +18,7 @@ from servertools.domains.videos.clients import (
     extract_video_id,
     extract_youtube_channel_refs_from_text,
     extract_youtube_video_ids_from_text,
+    parse_lemmy_community_ref,
 )
 from servertools.domains.videos.repository import (
     DiscoveryHopRecord,
@@ -89,7 +91,8 @@ class VideoDiscoveryService:
         youtube_client: YouTubeClient,
         llm_client: LLMClient,
         rss_client: YouTubeRssDiscoveryClient | None = None,
-        reddit_client: RedditDiscoveryProtocol | None = None,
+        lemmy_client: LemmyDiscoveryProtocol | None = None,
+        lobsters_client: LobstersDiscoveryProtocol | None = None,
         hn_client: HnDiscoveryProtocol | None = None,
         preferred_languages: Sequence[str] = ("en", "ru"),
         min_duration_seconds: int = 600,
@@ -106,7 +109,8 @@ class VideoDiscoveryService:
         self._youtube = youtube_client
         self._llm = llm_client
         self._rss = rss_client
-        self._reddit = reddit_client
+        self._lemmy = lemmy_client
+        self._lobsters = lobsters_client
         self._hn = hn_client
         self._preferred_languages = tuple(
             lang.strip().lower() for lang in preferred_languages if lang.strip()
@@ -372,6 +376,9 @@ class VideoDiscoveryService:
     def delete_source(self, source_id: int) -> bool:
         return self._repo.delete_source(source_id)
 
+    def seed_default_sources(self) -> int:
+        return self._repo.seed_default_sources()
+
     def get_stats(self) -> VideoStatsSnapshot:
         today_start = _utc_day_start(self._clock())
         return self._repo.get_stats(today_start=today_start)
@@ -424,7 +431,7 @@ class VideoDiscoveryService:
             sources = self._repo.list_sources(enabled_only=True)
             seed_channel_ids = {s.value for s in sources if s.kind == "seed_channel"}
 
-            # 1a. Poll zero-quota discovery sources (Reddit, HN, Seed RSS)
+            # 1a. Poll zero-quota discovery sources (Lemmy, Lobste.rs, HN, Seed RSS)
             discovered_by_id: dict[str, DiscoveredCandidate] = {}
             for src in sources:
                 if src.kind == "search_query":
@@ -961,10 +968,18 @@ class VideoDiscoveryService:
         self, source: DiscoverySourceRecord
     ) -> tuple[list[DiscoveredCandidate], str | None]:
         try:
-            if source.kind == "subreddit":
-                if self._reddit is None:
+            if source.kind == "lemmy":
+                if self._lemmy is None:
                     return [], None
-                return await self._reddit.fetch_subreddit_videos(source.value), None
+                return await self._lemmy.fetch_community_videos(source.value), None
+            if source.kind == "lobsters":
+                if self._lobsters is None:
+                    return [], None
+                try:
+                    min_score = int(source.value)
+                except ValueError:
+                    min_score = 5
+                return await self._lobsters.fetch_videos(min_score=min_score), None
             if source.kind == "seed_channel":
                 if self._rss is None:
                     return [], None
@@ -994,23 +1009,21 @@ def _normalize_source_value(kind: str, value: str) -> str:
     clean = value.strip()
     if not clean:
         raise DomainError("Discovery source value cannot be empty")
-    if kind == "subreddit":
-        if clean.lower().startswith("/r/"):
-            clean = clean[3:]
-        elif clean.lower().startswith("r/"):
-            clean = clean[2:]
-        clean = clean.strip("/")
-        if not clean:
-            raise DomainError("Subreddit name cannot be empty")
-        return clean
-    if kind == "hn":
+    if kind == "lemmy":
+        comm_name, instance = parse_lemmy_community_ref(clean)
+        if not comm_name:
+            raise DomainError("Lemmy community name cannot be empty")
+        return f"{comm_name}@{instance}"
+    if kind in {"hn", "lobsters"}:
+        label = "HN" if kind == "hn" else "Lobste.rs"
+        example = "30" if kind == "hn" else "5"
         try:
-            points = int(clean)
+            threshold = int(clean)
         except ValueError as exc:
             raise DomainError(
-                "HN source value must be a minimum points integer (e.g. '30')"
+                f"{label} source value must be a minimum score integer (e.g. '{example}')"
             ) from exc
-        if points < 0:
-            raise DomainError("HN minimum points must be non-negative")
-        return str(points)
+        if threshold < 0:
+            raise DomainError(f"{label} minimum score must be non-negative")
+        return str(threshold)
     return clean

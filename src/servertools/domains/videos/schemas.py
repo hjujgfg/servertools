@@ -15,7 +15,7 @@ SlopFlag = Literal[
     "listicle_filler",
     "content_farm",
 ]
-DiscoverySourceKind = Literal["subreddit", "seed_channel", "search_query", "hn"]
+DiscoverySourceKind = Literal["lemmy", "lobsters", "seed_channel", "search_query", "hn"]
 
 
 class VideoInspectRequest(BaseModel):
@@ -120,6 +120,10 @@ class DiscoverySourceResponse(BaseModel):
 
 class DiscoverySourceDeleteResponse(BaseModel):
     deleted: bool
+
+
+class DiscoverySourceSeedResponse(BaseModel):
+    added: int
 
 
 class VideoSyncRequest(BaseModel):

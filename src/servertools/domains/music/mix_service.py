@@ -587,7 +587,11 @@ class DailyMixService:
             return ([resolved] if resolved else []), f"artist:{seed_artist}"
 
         if tag:
-            hits = await self._mb.search_artists_by_tags([tag], limit=15)
+            try:
+                hits = await self._mb.search_artists_by_tags([tag], limit=15)
+            except UpstreamError as exc:
+                logger.warning("MB tag seed search failed for '%s': %s", tag, exc)
+                return [], f"tag:{tag}"
             self._rng.shuffle(hits)
             cluster: list[_SeedArtist] = []
             for hit in hits:
@@ -595,10 +599,14 @@ class DailyMixService:
                     break
                 if normalize_artist_key(hit.name) in blocked_ai_artists:
                     continue
-                ver = await self._verifier.verify_artist(hit.name, mbid=hit.mbid)
-                if ver.verdict.verdict != "human":
+                ver = await self._safe_verify_human(hit.name, mbid=hit.mbid)
+                if ver is None:
                     continue
-                prof = await self._mb.get_artist_profile(hit.mbid)
+                try:
+                    prof = await self._mb.get_artist_profile(hit.mbid)
+                except UpstreamError as exc:
+                    logger.warning("MB profile lookup failed for tag seed %s: %s", hit.name, exc)
+                    continue
                 if prof is None:
                     continue
                 cluster.append(_SeedArtist(name=prof.name, mbid=prof.mbid, profile=prof))
@@ -655,8 +663,8 @@ class DailyMixService:
             candidate = await self._resolve_seed_artist(sample.artist, sample.track)
             if candidate is None:
                 continue
-            ver = await self._verifier.verify_artist(candidate.name, mbid=candidate.mbid)
-            if ver.verdict.verdict != "human":
+            ver = await self._safe_verify_human(candidate.name, mbid=candidate.mbid)
+            if ver is None:
                 continue
             primary = candidate
             break
@@ -670,8 +678,8 @@ class DailyMixService:
 
         # Pick up to 2 companion seeds from recent scrobbles (prefer tag overlap)
         companions: list[tuple[int, _SeedArtist]] = []
-        for a_key in ranked_keys[:15]:
-            if a_key == primary_key or len(companions) >= 4:
+        for a_key in ranked_keys[:10]:
+            if a_key == primary_key or len(companions) >= 2:
                 continue
             sample = artist_sample[a_key]
             cand = await self._resolve_seed_artist(sample.artist, sample.track)
@@ -685,6 +693,18 @@ class DailyMixService:
             cluster.append(comp)
 
         return cluster, "recent_scrobbles"
+
+    async def _safe_verify_human(
+        self, artist_name: str, *, mbid: str | None = None
+    ) -> Any | None:
+        try:
+            res = await self._verifier.verify_artist(
+                artist_name, mbid=mbid, fast_mode=True
+            )
+        except UpstreamError as exc:
+            logger.warning("Skipping %s due to upstream verification error: %s", artist_name, exc)
+            return None
+        return res if res.verdict.verdict == "human" else None
 
     async def _resolve_seed_artist(
         self, artist_name: str, track_name: str | None = None
@@ -702,14 +722,22 @@ class DailyMixService:
                 logger.warning("LB lookup failed for %s - %s: %s", artist_name, track_name, exc)
 
         if artist_mbid is None:
-            hit = await self._mb.find_artist(artist_name)
-            if hit is not None:
-                artist_mbid = hit.mbid
+            try:
+                hit = await self._mb.find_artist(artist_name)
+                if hit is not None:
+                    artist_mbid = hit.mbid
+            except UpstreamError as exc:
+                logger.warning("MB find_artist failed for %s: %s", artist_name, exc)
+                return None
 
         if artist_mbid is None:
             return None
 
-        profile = await self._mb.get_artist_profile(artist_mbid)
+        try:
+            profile = await self._mb.get_artist_profile(artist_mbid)
+        except UpstreamError as exc:
+            logger.warning("MB profile lookup failed for %s: %s", artist_name, exc)
+            return None
         if profile is None:
             return None
 
@@ -943,8 +971,8 @@ class DailyMixService:
                 continue
 
             cand_mbid = rec.artist_mbids[0] if rec.artist_mbids else None
-            ver = await self._verifier.verify_artist(rec.artist_name, mbid=cand_mbid)
-            if ver.verdict.verdict != "human":
+            ver = await self._safe_verify_human(rec.artist_name, mbid=cand_mbid)
+            if ver is None:
                 continue
             cand_tags = tuple(ver.verdict.signals.get("tags") or ())
             if not _matches_tag_filters(cand_tags, exclude_tags=exclude_tags):
@@ -999,8 +1027,8 @@ class DailyMixService:
             if a_key in local_artists:
                 continue
 
-            ver = await self._verifier.verify_artist(art.name, mbid=art.artist_mbid)
-            if ver.verdict.verdict != "human":
+            ver = await self._safe_verify_human(art.name, mbid=art.artist_mbid)
+            if ver is None:
                 continue
             cand_tags = tuple(ver.verdict.signals.get("tags") or ())
             if not _matches_tag_filters(cand_tags, exclude_tags=exclude_tags):
@@ -1082,8 +1110,8 @@ class DailyMixService:
             ):
                 continue
 
-            ver = await self._verifier.verify_artist(cand_name, mbid=cand_mbid)
-            if ver.verdict.verdict != "human":
+            ver = await self._safe_verify_human(cand_name, mbid=cand_mbid)
+            if ver is None:
                 continue
             cand_tags = tuple(ver.verdict.signals.get("tags") or ())
             if not _matches_tag_filters(cand_tags, exclude_tags=exclude_tags):
@@ -1176,8 +1204,8 @@ class DailyMixService:
             if a_key in local_artists:
                 continue
 
-            ver = await self._verifier.verify_artist(art.name, mbid=art.artist_mbid)
-            if ver.verdict.verdict != "human":
+            ver = await self._safe_verify_human(art.name, mbid=art.artist_mbid)
+            if ver is None:
                 continue
             cand_tags = tuple(ver.verdict.signals.get("tags") or ())
             if not _matches_tag_filters(cand_tags, exclude_tags=exclude_tags):
@@ -1328,18 +1356,27 @@ class DailyMixService:
         for plan in ordered_plans:
             if len(picked) + len(overflow) >= want_total:
                 break
-            hits = await self._mb.search_artists_by_tags(
-                plan["tags"],
-                country=plan["country"],
-                begin_year_from=plan["year_from"],
-                begin_year_to=plan["year_to"],
-                limit=15,
-            )
-            # If era+geo filter was too narrow, relax year filter keeping country shift
-            if not hits and plan["strategy"] == "era_geo_shift" and plan["country"]:
+            try:
                 hits = await self._mb.search_artists_by_tags(
-                    plan["tags"], country=plan["country"], limit=15
+                    plan["tags"],
+                    country=plan["country"],
+                    begin_year_from=plan["year_from"],
+                    begin_year_to=plan["year_to"],
+                    limit=15,
                 )
+                # If era+geo filter was too narrow, relax year filter keeping country shift
+                if not hits and plan["strategy"] == "era_geo_shift" and plan["country"]:
+                    hits = await self._mb.search_artists_by_tags(
+                        plan["tags"], country=plan["country"], limit=15
+                    )
+            except UpstreamError as exc:
+                logger.warning(
+                    "Wildcard MB tag search failed for %s (%s): %s",
+                    plan["strategy"],
+                    plan["genre"],
+                    exc,
+                )
+                continue
             if not hits:
                 continue
 
@@ -1353,8 +1390,8 @@ class DailyMixService:
                 ):
                     continue
 
-                ver = await self._verifier.verify_artist(hit.name, mbid=hit.mbid)
-                if ver.verdict.verdict != "human":
+                ver = await self._safe_verify_human(hit.name, mbid=hit.mbid)
+                if ver is None:
                     continue
                 cand_tags = tuple(ver.verdict.signals.get("tags") or ())
                 if not _matches_tag_filters(cand_tags, exclude_tags=profile.exclude_tags):

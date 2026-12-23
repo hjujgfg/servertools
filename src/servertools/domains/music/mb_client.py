@@ -100,7 +100,7 @@ class AsyncRateLimiter:
             self._last_call = now
 
 
-_SHARED_MB_RATE_LIMITER = AsyncRateLimiter(min_interval_seconds=1.15)
+_SHARED_MB_RATE_LIMITER = AsyncRateLimiter(min_interval_seconds=1.25)
 
 
 @dataclass(frozen=True)

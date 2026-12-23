@@ -25,6 +25,8 @@ _PRE_AI_ERA_CUTOFF_YEAR = 2023
 _HIGH_VELOCITY_ALBUMS_PER_YEAR = 5
 _LB_ESTABLISHED_USERS_THRESHOLD = 50
 _LB_ESTABLISHED_LISTENS_THRESHOLD = 500
+_LB_FAST_PASS_USERS_THRESHOLD = 250
+_LB_FAST_PASS_LISTENS_THRESHOLD = 2500
 _LLM_HUMAN_PASS_THRESHOLD = 0.6
 _LLM_AI_SLOP_THRESHOLD = 0.35
 
@@ -155,6 +157,7 @@ class ArtistVerificationService:
         distributor: str | None = None,
         release_velocity_12m: int | None = None,
         refresh: bool = False,
+        fast_mode: bool = False,
     ) -> ArtistVerificationResult:
         clean_name = artist_name.strip()
         if not clean_name:
@@ -177,16 +180,13 @@ class ArtistVerificationService:
             if hit is not None:
                 resolved_mbid = hit.mbid
 
-        profile: ArtistProfile | None = None
-        if resolved_mbid is not None:
+        if resolved_mbid is not None and existing is None:
             # Check MBID-keyed manual/cached verdict after resolving MBID
-            if existing is None:
-                mbid_verdict = self._repo.get_verdict_by_mbid(resolved_mbid)
-                if mbid_verdict is not None and (
-                    mbid_verdict.source in {"manual", "blocklist"} or not refresh
-                ):
-                    return ArtistVerificationResult(verdict=mbid_verdict, cached=True)
-            profile = await self._mb.get_artist_profile(resolved_mbid)
+            mbid_verdict = self._repo.get_verdict_by_mbid(resolved_mbid)
+            if mbid_verdict is not None and (
+                mbid_verdict.source in {"manual", "blocklist"} or not refresh
+            ):
+                return ArtistVerificationResult(verdict=mbid_verdict, cached=True)
 
         lb_max_users = 0
         lb_total_listens = 0
@@ -206,6 +206,28 @@ class ArtistVerificationService:
                     resolved_mbid,
                     exc.message,
                 )
+
+        lb_fast_pass = fast_mode and (
+            lb_max_users >= _LB_FAST_PASS_USERS_THRESHOLD
+            or lb_total_listens >= _LB_FAST_PASS_LISTENS_THRESHOLD
+        )
+
+        profile: ArtistProfile | None = None
+        if resolved_mbid is not None and not lb_fast_pass:
+            try:
+                profile = await self._mb.get_artist_profile(resolved_mbid)
+            except UpstreamError as exc:
+                if lb_max_users >= _LB_ESTABLISHED_USERS_THRESHOLD or (
+                    lb_total_listens >= _LB_ESTABLISHED_LISTENS_THRESHOLD
+                ):
+                    logger.warning(
+                        "MusicBrainz profile lookup failed for %s (%s), relying on LB history: %s",
+                        clean_name,
+                        resolved_mbid,
+                        exc.message,
+                    )
+                else:
+                    raise
 
         canonical_name = profile.name if profile is not None else clean_name
         ai_markers = _find_ai_markers(profile)

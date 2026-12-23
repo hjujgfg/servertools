@@ -1,22 +1,30 @@
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-
-class TrackRecommendation(BaseModel):
-    name: str
-    url: str | None = None
+VerdictLiteral = Literal["human", "suspect", "ai_slop"]
+VerdictSourceLiteral = Literal["provenance_rules", "llm", "manual", "blocklist"]
 
 
-class MusicRecommendationResponse(BaseModel):
+class ArtistVerdictResponse(BaseModel):
     artist: str
-    artist_url: str | None = None
-    track: TrackRecommendation | None = None
-    bio: str
-    tags: list[str]
-    trace: list[str] | None = None
-    date: str | None = None
+    artist_key: str
+    mbid: str | None = None
+    verdict: VerdictLiteral
+    confidence: float
+    source: VerdictSourceLiteral
+    signals: dict[str, Any]
+    reason: str | None = None
+    cached: bool | None = None
+    updated_at: str
+
+
+class ArtistVerdictOverrideRequest(BaseModel):
+    artist: str = Field(min_length=1)
+    verdict: VerdictLiteral
+    reason: str | None = None
+    mbid: str | None = None
 
 
 class ScrobbleCreateRequest(BaseModel):
@@ -43,15 +51,6 @@ class ScrobbleResponse(BaseModel):
     album: str | None = None
     played_at: str
     created: bool | None = None
-
-
-class LastFmRecentTrackResponse(BaseModel):
-    artist: str
-    track: str
-    album: str | None = None
-    url: str | None = None
-    played_at: str | None = None
-    now_playing: bool = False
 
 
 class ListenBrainzTrackMetadata(BaseModel):

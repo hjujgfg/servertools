@@ -15,8 +15,18 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8000
     api_key: str = ""
-    lastfm_api_key: str = ""
-    lastfm_username: str = ""
+    music_username: str = "servertools"
+    musicbrainz_user_agent: str = "servertools/0.1.0 (https://github.com/hjujgfg/servertools)"
+    listenbrainz_base_url: str = "https://api.listenbrainz.org"
+    listenbrainz_labs_base_url: str = "https://labs.api.listenbrainz.org"
+    listenbrainz_token: str = ""
+    listenbrainz_similar_artists_algorithm: str = (
+        "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
+    )
+    listenbrainz_similar_recordings_algorithm: str = (
+        "session_based_days_7500_session_300_contribution_5_threshold_15_limit_50_skip_30"
+    )
+    music_default_mix_size: int = 16
     deepinfra_api_key: str = ""
     deepinfra_model: str = "google/gemma-4-31B-it"
     weather_default_lat: float = 53.3498

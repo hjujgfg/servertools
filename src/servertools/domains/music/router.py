@@ -7,13 +7,18 @@ from fastapi import APIRouter, Depends, Header, Query
 
 from servertools.core.config import Settings, get_settings
 from servertools.core.exceptions import DomainError
+from servertools.core.llm import DeepInfraClient
 from servertools.core.security import (
     extract_listenbrainz_token,
     is_valid_listenbrainz_token,
     verify_listenbrainz_token,
     verify_webhook_api_key,
 )
-from servertools.domains.music.client import LastFmClient
+from servertools.domains.music.mb_client import ListenBrainzClient, MusicBrainzClient
+from servertools.domains.music.mix_repository import (
+    ArtistVerdictRecord,
+    SqliteMusicMixRepository,
+)
 from servertools.domains.music.repository import (
     ScrobbleRecord,
     SqliteScrobbleRepository,
@@ -21,46 +26,44 @@ from servertools.domains.music.repository import (
     TrackTagRecord,
 )
 from servertools.domains.music.schemas import (
-    LastFmRecentTrackResponse,
+    ArtistVerdictOverrideRequest,
+    ArtistVerdictResponse,
     ListenBrainzSubmitRequest,
     ListenBrainzSubmitResponse,
     ListenBrainzValidateTokenResponse,
-    MusicRecommendationResponse,
     ScrobbleCreateRequest,
     ScrobbleResponse,
-    TrackRecommendation,
     TrackTagCreateRequest,
     TrackTagDeleteResponse,
     TrackTagResponse,
+    VerdictLiteral,
     WebScrobblerSong,
     WebScrobblerWebhookRequest,
     WebScrobblerWebhookResponse,
 )
 from servertools.domains.music.scrobble_service import ScrobbleInput, ScrobbleService
-from servertools.domains.music.service import (
-    DailyCache,
-    MusicRecommendation,
-    MusicRecommendationService,
-)
 from servertools.domains.music.tag_service import TrackTagService
+from servertools.domains.music.verifier import ArtistVerificationService
 
 router = APIRouter(prefix="/music", tags=["music"])
 listenbrainz_router = APIRouter(prefix="/1", tags=["listenbrainz"])
 webhook_router = APIRouter(prefix="/api/v1/music/webhooks", tags=["webhooks"])
 
-_daily_cache: DailyCache = {}
 
-
-def _to_response(rec: MusicRecommendation) -> MusicRecommendationResponse:
-    track = TrackRecommendation(name=rec.track.name, url=rec.track.url) if rec.track else None
-    return MusicRecommendationResponse(
-        artist=rec.artist,
-        artist_url=rec.artist_url,
-        track=track,
-        bio=rec.bio,
-        tags=rec.tags,
-        trace=rec.trace,
-        date=rec.recommended_date.isoformat() if rec.recommended_date else None,
+def _to_verdict_response(
+    record: ArtistVerdictRecord, *, cached: bool | None = None
+) -> ArtistVerdictResponse:
+    return ArtistVerdictResponse(
+        artist=record.artist_name,
+        artist_key=record.artist_key,
+        mbid=record.mbid,
+        verdict=record.verdict,
+        confidence=record.confidence,
+        source=record.source,
+        signals=record.signals,
+        reason=record.reason,
+        cached=cached,
+        updated_at=record.updated_at.isoformat(),
     )
 
 
@@ -77,12 +80,41 @@ def _to_scrobble_response(
     )
 
 
-async def get_music_service(
+async def get_verifier_service(
     settings: Annotated[Settings, Depends(get_settings)],
-) -> AsyncIterator[MusicRecommendationService]:
-    async with httpx.AsyncClient(timeout=10.0) as http_client:
-        client = LastFmClient(api_key=settings.lastfm_api_key, http_client=http_client)
-        yield MusicRecommendationService(client=client, daily_cache=_daily_cache)
+) -> AsyncIterator[ArtistVerificationService]:
+    repo = SqliteMusicMixRepository(settings.db_path)
+    async with httpx.AsyncClient(timeout=15.0) as http_client:
+        mb_client = MusicBrainzClient(
+            http_client=http_client,
+            user_agent=settings.musicbrainz_user_agent,
+            cache=repo,
+        )
+        lb_client = ListenBrainzClient(
+            http_client=http_client,
+            user_agent=settings.musicbrainz_user_agent,
+            base_url=settings.listenbrainz_base_url,
+            labs_base_url=settings.listenbrainz_labs_base_url,
+            token=settings.listenbrainz_token,
+            similar_artists_algorithm=settings.listenbrainz_similar_artists_algorithm,
+            similar_recordings_algorithm=settings.listenbrainz_similar_recordings_algorithm,
+            cache=repo,
+        )
+        llm_client = (
+            DeepInfraClient(
+                api_key=settings.deepinfra_api_key,
+                model=settings.deepinfra_model,
+                http_client=http_client,
+            )
+            if settings.deepinfra_api_key
+            else None
+        )
+        yield ArtistVerificationService(
+            mb_client=mb_client,
+            lb_client=lb_client,
+            repository=repo,
+            llm_client=llm_client,
+        )
 
 
 def get_scrobble_service(
@@ -112,66 +144,53 @@ def _to_tag_response(
 
 
 @router.get(
-    "/recommendations",
-    response_model=MusicRecommendationResponse,
+    "/verify",
+    response_model=ArtistVerdictResponse,
     response_model_exclude_none=True,
 )
-async def get_music_recommendation(
-    artist: Annotated[str, Query(min_length=1, description="Seed band or artist name")],
-    service: Annotated[MusicRecommendationService, Depends(get_music_service)],
-    include_trace: Annotated[
-        bool, Query(description="Include the 2-hop artist path in the response")
-    ] = False,
-) -> MusicRecommendationResponse:
-    rec = await service.recommend(artist, include_trace=include_trace)
-    return _to_response(rec)
-
-
-@router.get(
-    "/daily",
-    response_model=MusicRecommendationResponse,
-    response_model_exclude_none=True,
-)
-async def get_daily_music_recommendation(
-    service: Annotated[MusicRecommendationService, Depends(get_music_service)],
-    settings: Annotated[Settings, Depends(get_settings)],
-    include_trace: Annotated[
-        bool, Query(description="Include the 2-hop artist path in the response")
-    ] = False,
+async def verify_artist(
+    artist: Annotated[str, Query(min_length=1, description="Artist name to verify")],
+    service: Annotated[ArtistVerificationService, Depends(get_verifier_service)],
+    mbid: Annotated[str | None, Query(description="Optional MusicBrainz artist MBID")] = None,
     refresh: Annotated[
-        bool, Query(description="Bypass today's cache and roll a new recommendation")
+        bool,
+        Query(description="Bypass cached auto-verdicts and re-run provenance verification"),
     ] = False,
-) -> MusicRecommendationResponse:
-    rec = await service.recommend_daily(
-        settings.lastfm_username,
-        include_trace=include_trace,
-        refresh=refresh,
+) -> ArtistVerdictResponse:
+    result = await service.verify_artist(artist, mbid=mbid, refresh=refresh)
+    return _to_verdict_response(result.verdict, cached=result.cached)
+
+
+@router.post(
+    "/verdicts",
+    response_model=ArtistVerdictResponse,
+    response_model_exclude_none=True,
+)
+async def set_artist_verdict(
+    body: ArtistVerdictOverrideRequest,
+    service: Annotated[ArtistVerificationService, Depends(get_verifier_service)],
+) -> ArtistVerdictResponse:
+    record = service.set_manual_verdict(
+        artist_name=body.artist,
+        verdict=body.verdict,
+        reason=body.reason,
+        mbid=body.mbid,
     )
-    return _to_response(rec)
+    return _to_verdict_response(record)
 
 
 @router.get(
-    "/lastfm/users/{username}/recent",
-    response_model=list[LastFmRecentTrackResponse],
+    "/verdicts",
+    response_model=list[ArtistVerdictResponse],
     response_model_exclude_none=True,
 )
-async def get_lastfm_user_recent_tracks(
-    username: str,
-    service: Annotated[MusicRecommendationService, Depends(get_music_service)],
-    limit: Annotated[int, Query(ge=1, le=200)] = 20,
-) -> list[LastFmRecentTrackResponse]:
-    tracks = await service.get_user_recent_tracks(username, limit=limit)
-    return [
-        LastFmRecentTrackResponse(
-            artist=t.artist,
-            track=t.track,
-            album=t.album,
-            url=t.url,
-            played_at=t.played_at.isoformat() if t.played_at else None,
-            now_playing=t.now_playing,
-        )
-        for t in tracks
-    ]
+async def list_artist_verdicts(
+    service: Annotated[ArtistVerificationService, Depends(get_verifier_service)],
+    verdict: Annotated[VerdictLiteral | None, Query(description="Filter by verdict")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[ArtistVerdictResponse]:
+    records = service.list_verdicts(verdict=verdict, limit=limit)
+    return [_to_verdict_response(rec) for rec in records]
 
 
 @router.post(
@@ -268,7 +287,7 @@ def validate_listenbrainz_token(
         return ListenBrainzValidateTokenResponse(
             message="Token valid.",
             valid=True,
-            user_name=settings.lastfm_username or "servertools",
+            user_name=settings.music_username or "servertools",
         )
     return ListenBrainzValidateTokenResponse(
         message="Token invalid.",

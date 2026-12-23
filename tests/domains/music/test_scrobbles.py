@@ -18,7 +18,7 @@ def _make_app_with_db(tmp_path: Path, *, api_key: str = "") -> TestClient:
     app.dependency_overrides[get_settings] = lambda: Settings(
         api_key=api_key,
         db_path=str(db_file),
-        lastfm_username="tester",
+        music_username="tester",
     )
     return TestClient(app)
 

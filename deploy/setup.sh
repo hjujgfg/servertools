@@ -66,7 +66,7 @@ if [[ ! -f "${APP_DIR}/.env" ]]; then
     echo "==> Creating .env from .env.example (setting APP_ENV=production)"
     sed 's/^APP_ENV=development$/APP_ENV=production/' "${APP_DIR}/.env.example" > "${APP_DIR}/.env"
     chmod 600 "${APP_DIR}/.env"
-    echo "    NOTE: Edit ${APP_DIR}/.env and fill in API_KEY / LASTFM_API_KEY / LASTFM_USERNAME."
+    echo "    NOTE: Edit ${APP_DIR}/.env and fill in API_KEY / DEEPINFRA_API_KEY."
 else
     echo "==> Keeping existing ${APP_DIR}/.env"
 fi

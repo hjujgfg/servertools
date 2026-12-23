@@ -41,7 +41,7 @@ Mount the router on `api_v1` in `src/servertools/main.py`.
 
 ```bash
 ./deploy/setup.sh                    # create .venv, install deps, bootstrap .env, render unit
-# edit .env (set API_KEY, LASTFM_API_KEY, LASTFM_USERNAME, HOST/PORT)
+# edit .env (set API_KEY, DEEPINFRA_API_KEY, HOST/PORT)
 ./deploy/setup.sh --install-service  # install, enable, and (re)start systemd --user service
 ```
 

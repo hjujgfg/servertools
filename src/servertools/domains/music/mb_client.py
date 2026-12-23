@@ -100,7 +100,7 @@ class AsyncRateLimiter:
             self._last_call = now
 
 
-_SHARED_MB_RATE_LIMITER = AsyncRateLimiter(min_interval_seconds=1.05)
+_SHARED_MB_RATE_LIMITER = AsyncRateLimiter(min_interval_seconds=1.15)
 
 
 @dataclass(frozen=True)
@@ -439,22 +439,29 @@ class MusicBrainzClient:
         }
         url = f"{self._base_url}/{path.lstrip('/')}"
 
-        for attempt in range(2):
+        max_attempts = 4
+        for attempt in range(max_attempts):
             await self._rate_limiter.acquire()
             try:
                 response = await self._http.get(url, params=query, headers=headers)
+            except httpx.TransportError as exc:
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(min(1.2 * (attempt + 1), 4.0))
+                    continue
+                raise UpstreamError(f"MusicBrainz request failed: {exc}") from exc
             except httpx.HTTPError as exc:
                 raise UpstreamError(f"MusicBrainz request failed: {exc}") from exc
 
             if response.status_code == 404:
                 return None
 
-            if response.status_code in {429, 503} and attempt == 0:
+            if response.status_code in {429, 503} and attempt < max_attempts - 1:
                 retry_after = response.headers.get("Retry-After")
+                default_delay = min(1.2 * (attempt + 1), 4.0)
                 try:
-                    delay = min(float(retry_after), 3.0) if retry_after else 1.5
+                    delay = min(float(retry_after), 5.0) if retry_after else default_delay
                 except ValueError:
-                    delay = 1.5
+                    delay = default_delay
                 await asyncio.sleep(max(delay, 0.0))
                 continue
 

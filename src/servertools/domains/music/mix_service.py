@@ -126,9 +126,29 @@ class _SelectedTrack:
     trace: tuple[str, ...] = ()
 
 
+_STRUCTURAL_HOP_RELATIONS = frozenset(
+    {
+        "member of band",
+        "founder",
+        "subgroup",
+        "is person",
+        "supporting musician",
+        "vocal supporting musician",
+        "instrumental supporting musician",
+    }
+)
+
+_NOVELTY_TRACK_RE = re.compile(
+    r"(?:\b(?:commentary|interview|skit|spoken word|karaoke|instrumental version)\b|"
+    r"\((?:live|demo|rehearsal|acoustic demo|radio edit)\b|"
+    r"\b4[′']33[″\"]?)",
+    re.IGNORECASE,
+)
+
+
 def popularity_damped_score(similarity: float, listen_count: int) -> float:
-    """Suppress mega-hub collapse via log2 popularity damping."""
-    return float(similarity) / math.log2(2.0 + max(int(listen_count), 0))
+    """Suppress mega-hub collapse via power-law popularity damping."""
+    return float(similarity) / ((1000.0 + max(int(listen_count), 0)) ** 0.45)
 
 
 def compute_bucket_quotas(
@@ -776,7 +796,7 @@ class DailyMixService:
         async def fetch_sim_artists(seed: _SeedArtist) -> list[tuple[Any, str]]:
             async with sem:
                 try:
-                    items = await self._lb.get_similar_artists(seed.mbid, limit=40)
+                    items = await self._lb.get_similar_artists(seed.mbid, limit=65)
                     return [(item, seed.name) for item in items]
                 except UpstreamError as exc:
                     logger.warning("LB similar-artists failed for %s: %s", seed.name, exc)
@@ -1001,7 +1021,7 @@ class DailyMixService:
             and play_counts.get(normalize_artist_key(art.name), 0)
             <= _HEAVY_SCROBBLE_ARTIST_THRESHOLD
             and can_use_artist(art.name)
-        ][:24]
+        ][:45]
 
         sem = asyncio.Semaphore(4)
 
@@ -1082,11 +1102,13 @@ class DailyMixService:
         local_artists: set[str] = set()
         want_total = quota + 3
 
-        # 3a. MusicBrainz structural hops (shared members / side projects / collaborations)
+        # 3a. MusicBrainz structural hops (band members, side projects, subgroups)
         structural_candidates: list[tuple[str, str, tuple[str, ...]]] = []
         for seed in seed_cluster:
-            for rel in seed.profile.member_or_related_artists[:6]:
+            for rel in seed.profile.member_or_related_artists:
                 if rel.target_mbid in seed_mbids:
+                    continue
+                if rel.relation_type.strip().lower() not in _STRUCTURAL_HOP_RELATIONS:
                     continue
                 structural_candidates.append(
                     (
@@ -1144,8 +1166,10 @@ class DailyMixService:
             )
 
         # 3b. 2-hop ListenBrainz walk (exclude hop-0 and hop-1 artists, popularity damped)
-        # Pick 3 distinct hop-1 stepping stones from ranks 2..12 to avoid mega-hubs
-        stepping_pool = list(hop1_artist_pool[1:14] or hop1_artist_pool[:4])
+        # Pick 3 distinct mid-rank hop-1 stepping stones (ranks 6..28) to avoid mega-hubs
+        stepping_pool = list(
+            hop1_artist_pool[6:28] or hop1_artist_pool[1:14] or hop1_artist_pool[:4]
+        )
         self._rng.shuffle(stepping_pool)
         stepping_stones = stepping_pool[:3]
 
@@ -1154,7 +1178,7 @@ class DailyMixService:
         async def fetch_hop2(hop1_art: Any, seed_name: str) -> list[tuple[Any, str, str]]:
             async with sem:
                 try:
-                    items = await self._lb.get_similar_artists(hop1_art.artist_mbid, limit=30)
+                    items = await self._lb.get_similar_artists(hop1_art.artist_mbid, limit=45)
                     return [(item, seed_name, hop1_art.name) for item in items]
                 except UpstreamError as exc:
                     logger.warning("LB hop-2 failed for %s: %s", hop1_art.name, exc)
@@ -1181,7 +1205,7 @@ class DailyMixService:
                 if prev is None or item.score > prev[3]:
                     hop2_dedup[item.artist_mbid] = (item, seed_name, hop1_name, float(item.score))
 
-        hop2_shortlist = sorted(hop2_dedup.values(), key=lambda t: t[3], reverse=True)[:18]
+        hop2_shortlist = sorted(hop2_dedup.values(), key=lambda t: t[3], reverse=True)[:32]
 
         async def damp_hop2(
             item: Any, seed_name: str, hop1_name: str, raw_score: float
@@ -1502,15 +1526,24 @@ class DailyMixService:
         top_recs: Sequence[TopRecordingResult],
         can_use_track: Callable[..., bool],
     ) -> tuple[str, str | None] | None:
-        # Prefer top human-listened tracks (pick among top 5 unplayed for slight variety)
         eligible: list[TopRecordingResult] = [
-            rec for rec in top_recs[:15] if can_use_track(artist, rec.recording_name)
+            rec
+            for rec in top_recs[:20]
+            if can_use_track(artist, rec.recording_name)
+            and not _NOVELTY_TRACK_RE.search(rec.recording_name)
         ]
-        if eligible:
-            top_slice = eligible[:4]
-            chosen = self._rng.choice(top_slice)
-            return chosen.recording_name, chosen.recording_mbid
-        return None
+        if not eligible:
+            return None
+        # For big catalogs with many well-listened tracks, skip the #1 overplayed radio single
+        # and sample from ranks #2..#10 so orbit picks feel fresh rather than generic top-40 hits.
+        if len(eligible) >= 8 and eligible[7].total_user_count >= 25:
+            pool = eligible[1:10]
+        elif len(eligible) >= 5 and eligible[4].total_user_count >= 50:
+            pool = eligible[1:6]
+        else:
+            pool = eligible[:4]
+        chosen = self._rng.choice(pool)
+        return chosen.recording_name, chosen.recording_mbid
 
     # --- Step 4: Arc Sequencing & Liner Notes ---
 

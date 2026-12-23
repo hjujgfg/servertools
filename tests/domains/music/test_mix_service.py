@@ -419,9 +419,37 @@ def test_compute_bucket_quotas_scales_with_adventurousness() -> None:
 
 
 def test_popularity_damped_score_suppresses_mega_hubs() -> None:
-    mega_hub = popularity_damped_score(1000.0, 10_000_000)
-    niche_gem = popularity_damped_score(600.0, 500)
+    mega_hub = popularity_damped_score(5000.0, 15_000_000)
+    mid_tier = popularity_damped_score(800.0, 40_000)
+    niche_gem = popularity_damped_score(150.0, 2_000)
+    assert mid_tier > mega_hub
     assert niche_gem > mega_hub
+
+
+def test_pick_unplayed_track_skips_radio_hit_and_novelty_tracks(tmp_path: Path) -> None:
+    service, _, _, _ = _build_rich_fixture(tmp_path)
+    recs = [
+        TopRecordingResult("r0", "Overplayed #1 Single", "Big Band", None, 900_000, 50_000),
+        TopRecordingResult("r-live", "Big Song (Live)", "Big Band", None, 400_000, 20_000),
+        TopRecordingResult("r-silence", "4′33″ (Studio mix)", "Big Band", None, 300_000, 15_000),
+        *[
+            TopRecordingResult(f"r{i}", f"Deep Cut {i}", "Big Band", None, 50_000, 1_000)
+            for i in range(1, 10)
+        ],
+    ]
+    picked_titles = {
+        service._pick_unplayed_track(
+            artist="Big Band",
+            mbid="mb-big",
+            top_recs=recs,
+            can_use_track=lambda _a, _t: True,
+        )[0]
+        for _ in range(25)
+    }
+    assert "Overplayed #1 Single" not in picked_titles
+    assert "Big Song (Live)" not in picked_titles
+    assert "4′33″ (Studio mix)" not in picked_titles
+    assert picked_titles.issubset({f"Deep Cut {i}" for i in range(1, 10)})
 
 
 def test_generate_daily_mix_fills_four_buckets_filters_ai_and_persists(tmp_path: Path) -> None:

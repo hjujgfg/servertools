@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     weather_default_lon: float = -6.2603
     weather_cache_ttl_seconds: int = 1800
     youtube_api_key: str = ""
+    youtube_client_id: str = ""
+    youtube_client_secret: str = ""
+    youtube_refresh_token: str = ""
+    music_daily_mix_playlist_id: str = ""
+    music_youtube_playlist_privacy: str = "private"
     videos_daily_quota_budget: int = 2500
     videos_daily_llm_limit: int = 25
     videos_min_duration_seconds: int = 600

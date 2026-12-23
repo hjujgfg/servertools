@@ -39,7 +39,10 @@ from servertools.domains.music.schemas import (
     MixItemResponse,
     MixProfileResponse,
     MixProfileUpsertRequest,
+    MixQueueUrlResponse,
     MixResponse,
+    MixYouTubeSyncRequest,
+    MixYouTubeSyncResponse,
     ScrobbleCreateRequest,
     ScrobbleResponse,
     TrackTagCreateRequest,
@@ -53,6 +56,11 @@ from servertools.domains.music.schemas import (
 from servertools.domains.music.scrobble_service import ScrobbleInput, ScrobbleService
 from servertools.domains.music.tag_service import TrackTagService
 from servertools.domains.music.verifier import ArtistVerificationService
+from servertools.domains.music.yt_music import (
+    YouTubePlaylistClient,
+    YouTubeTrackResolver,
+    build_queue_url,
+)
 
 router = APIRouter(prefix="/music", tags=["music"])
 listenbrainz_router = APIRouter(prefix="/1", tags=["listenbrainz"])
@@ -97,8 +105,11 @@ def _to_profile_response(profile: MixProfile) -> MixProfileResponse:
 def _to_mix_response(mix: MixRecord) -> MixResponse:
     bucket_counts: dict[str, int] = {}
     items: list[MixItemResponse] = []
+    video_ids: list[str] = []
     for item in mix.items:
         bucket_counts[item.bucket] = bucket_counts.get(item.bucket, 0) + 1
+        if item.youtube_video_id:
+            video_ids.append(item.youtube_video_id)
         items.append(
             MixItemResponse(
                 position=item.position,
@@ -124,6 +135,7 @@ def _to_mix_response(mix: MixRecord) -> MixResponse:
         seed=mix.seed,
         adventurousness=mix.adventurousness,
         youtube_playlist_id=mix.youtube_playlist_id,
+        queue_url=build_queue_url(video_ids),
         synced_at=mix.synced_at.isoformat() if mix.synced_at else None,
         created_at=mix.created_at.isoformat(),
         bucket_counts=bucket_counts,
@@ -218,6 +230,17 @@ async def get_mix_service(
             repository=mix_repo,
             llm_client=llm_client,
         )
+        yt_resolver = YouTubeTrackResolver(
+            cache=mix_repo,
+            http_client=http_client,
+            youtube_api_key=settings.youtube_api_key,
+        )
+        yt_playlist = YouTubePlaylistClient(
+            client_id=settings.youtube_client_id,
+            client_secret=settings.youtube_client_secret,
+            refresh_token=settings.youtube_refresh_token,
+            http_client=http_client,
+        )
         yield DailyMixService(
             scrobble_repo=scrobble_repo,
             tag_repo=tag_repo,
@@ -227,7 +250,11 @@ async def get_mix_service(
             lb_client=lb_client,
             verifier=verifier,
             llm_client=llm_client,
+            yt_resolver=yt_resolver,
+            yt_playlist_client=yt_playlist,
             default_mix_size=settings.music_default_mix_size,
+            default_daily_playlist_id=settings.music_daily_mix_playlist_id,
+            default_playlist_privacy=settings.music_youtube_playlist_privacy,
         )
 
 
@@ -320,6 +347,12 @@ async def generate_mix(
         float | None, Query(ge=0.0, le=1.0, description="Override 0.0 (safe) .. 1.0 (wild)")
     ] = None,
     size: Annotated[int | None, Query(ge=4, le=50, description="Override track count")] = None,
+    resolve_youtube: Annotated[
+        bool | None, Query(description="Resolve tracks to YouTube Art Track IDs")
+    ] = None,
+    sync_youtube: Annotated[
+        bool | None, Query(description="Sync mix to rolling YouTube Music playlist via OAuth")
+    ] = None,
 ) -> MixResponse:
     effective_profile = profile or (body.profile if body else "daily")
     effective_seed_artist = (
@@ -330,6 +363,14 @@ async def generate_mix(
         adventurousness if adventurousness is not None else (body.adventurousness if body else None)
     )
     effective_size = size if size is not None else (body.size if body else None)
+    effective_resolve = (
+        resolve_youtube
+        if resolve_youtube is not None
+        else (body.resolve_youtube if body else False)
+    )
+    effective_sync = (
+        sync_youtube if sync_youtube is not None else (body.sync_youtube if body else False)
+    )
 
     mix = await service.generate_mix(
         profile_slug=effective_profile,
@@ -337,6 +378,8 @@ async def generate_mix(
         tag=effective_tag,
         adventurousness=effective_adv,
         size=effective_size,
+        resolve_youtube=effective_resolve,
+        sync_youtube=effective_sync,
     )
     return _to_mix_response(mix)
 
@@ -365,6 +408,75 @@ async def get_mix_by_id(
 ) -> MixResponse:
     mix = service.get_mix(mix_id)
     return _to_mix_response(mix)
+
+
+@router.get(
+    "/mixes/{mix_id}/queue-url",
+    response_model=MixQueueUrlResponse,
+    response_model_exclude_none=True,
+)
+async def get_mix_queue_url(
+    mix_id: int,
+    service: Annotated[DailyMixService, Depends(get_mix_service)],
+    refresh: Annotated[
+        bool, Query(description="Re-resolve YouTube Art Tracks bypassing cached IDs")
+    ] = False,
+) -> MixQueueUrlResponse:
+    res = await service.get_mix_queue_url(mix_id, force_refresh=refresh)
+    return MixQueueUrlResponse(
+        mix_id=res.mix_id,
+        queue_url=res.queue_url,
+        video_ids=list(res.video_ids),
+        resolved_count=res.resolved_count,
+        total_count=res.total_count,
+        unresolved_tracks=list(res.unresolved_tracks),
+    )
+
+
+@router.post(
+    "/mixes/{mix_id}/sync-youtube",
+    response_model=MixYouTubeSyncResponse,
+    response_model_exclude_none=True,
+)
+async def sync_mix_to_youtube(
+    mix_id: int,
+    service: Annotated[DailyMixService, Depends(get_mix_service)],
+    body: Annotated[MixYouTubeSyncRequest | None, Body()] = None,
+    playlist_id: Annotated[str | None, Query(description="Override target YT playlist ID")] = None,
+    privacy: Annotated[
+        str | None, Query(description="Playlist privacy: private | unlisted | public")
+    ] = None,
+    refresh: Annotated[
+        bool | None, Query(description="Re-resolve YouTube Art Tracks before syncing")
+    ] = None,
+) -> MixYouTubeSyncResponse:
+    effective_playlist_id = (
+        playlist_id if playlist_id is not None else (body.playlist_id if body else None)
+    )
+    effective_privacy = privacy if privacy is not None else (body.privacy if body else None)
+    effective_refresh = (
+        refresh if refresh is not None else (body.force_refresh if body else False)
+    )
+
+    res = await service.sync_mix_to_youtube(
+        mix_id,
+        playlist_id=effective_playlist_id,
+        privacy=effective_privacy,
+        force_refresh=effective_refresh,
+    )
+    return MixYouTubeSyncResponse(
+        mix_id=res.mix_id,
+        playlist_id=res.playlist_id,
+        playlist_url=res.playlist_url,
+        yt_music_url=res.yt_music_url,
+        queue_url=res.queue_url,
+        created_playlist=res.created_playlist,
+        tracks_removed=res.tracks_removed,
+        tracks_added=res.tracks_added,
+        tracks_unresolved=res.tracks_unresolved,
+        unresolved_tracks=list(res.unresolved_tracks),
+        synced_at=res.synced_at.isoformat(),
+    )
 
 
 @router.get(

@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily music mix generation and YouTube Music sync for servertools
+
+[Timer]
+OnCalendar=*-*-* 06:30:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

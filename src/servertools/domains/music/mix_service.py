@@ -31,6 +31,11 @@ from servertools.domains.music.mix_repository import (
 )
 from servertools.domains.music.repository import ScrobbleRecord, TrackTagRecord
 from servertools.domains.music.verifier import ArtistVerificationService
+from servertools.domains.music.yt_music import (
+    YouTubePlaylistSyncProtocol,
+    YouTubeTrackResolverProtocol,
+    build_queue_url,
+)
 
 logger = logging.getLogger("servertools.music.mix")
 
@@ -250,6 +255,31 @@ def _matches_tag_filters(
     return lowered.isdisjoint(blocked)
 
 
+@dataclass(frozen=True)
+class MixQueueUrlResult:
+    mix_id: int
+    queue_url: str | None
+    video_ids: tuple[str, ...]
+    resolved_count: int
+    total_count: int
+    unresolved_tracks: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MixYouTubeSyncResult:
+    mix_id: int
+    playlist_id: str
+    playlist_url: str
+    yt_music_url: str
+    queue_url: str | None
+    created_playlist: bool
+    tracks_removed: int
+    tracks_added: int
+    tracks_unresolved: int
+    unresolved_tracks: tuple[str, ...]
+    synced_at: datetime
+
+
 class DailyMixService:
     """4-bucket scrobble-seeded music discovery engine with Anti-AI-Slop gate and Gemma-4 arc."""
 
@@ -264,7 +294,11 @@ class DailyMixService:
         lb_client: ListenBrainzDiscoveryClient,
         verifier: ArtistVerificationService,
         llm_client: LLMClient | None = None,
+        yt_resolver: YouTubeTrackResolverProtocol | None = None,
+        yt_playlist_client: YouTubePlaylistSyncProtocol | None = None,
         default_mix_size: int = 16,
+        default_daily_playlist_id: str = "",
+        default_playlist_privacy: str = "private",
         rng: random.Random | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -276,7 +310,11 @@ class DailyMixService:
         self._lb = lb_client
         self._verifier = verifier
         self._llm = llm_client
+        self._yt_resolver = yt_resolver
+        self._yt_playlist = yt_playlist_client
         self._default_mix_size = max(1, default_mix_size)
+        self._default_daily_playlist_id = default_daily_playlist_id.strip()
+        self._default_playlist_privacy = default_playlist_privacy.strip().lower() or "private"
         self._rng = rng or random.Random()
         self._clock = clock or (lambda: datetime.now(UTC))
 
@@ -318,7 +356,7 @@ class DailyMixService:
             raise DomainError("adventurousness must be between 0.0 and 1.0")
         return self._mixes.upsert_profile(profile, now=self._clock())
 
-    # --- Mix reads ---
+    # --- Mix reads & YouTube resolution / sync ---
 
     def get_latest_mix(self, profile_slug: str = "daily") -> MixRecord:
         clean_slug = profile_slug.strip().lower() or "daily"
@@ -333,6 +371,123 @@ class DailyMixService:
             raise NotFoundError(f"Mix #{mix_id} not found")
         return mix
 
+    async def resolve_mix_tracks(self, mix_id: int, *, force_refresh: bool = False) -> MixRecord:
+        mix = self.get_mix(mix_id)
+        if self._yt_resolver is None:
+            raise DomainError("YouTube track resolver is not configured")
+
+        sem = asyncio.Semaphore(3)
+
+        async def resolve_one(
+            position: int, artist: str, track: str, current_vid: str | None
+        ) -> None:
+            if current_vid and not force_refresh:
+                return
+            async with sem:
+                rec = await self._yt_resolver.resolve_track(
+                    artist, track, force_refresh=force_refresh
+                )
+            if rec.video_id:
+                self._mixes.update_mix_item_video_id(
+                    mix_id=mix.id, position=position, video_id=rec.video_id
+                )
+
+        await asyncio.gather(
+            *(
+                resolve_one(item.position, item.artist, item.track, item.youtube_video_id)
+                for item in mix.items
+            )
+        )
+        return self.get_mix(mix.id)
+
+    async def get_mix_queue_url(
+        self, mix_id: int, *, force_refresh: bool = False
+    ) -> MixQueueUrlResult:
+        mix = self.get_mix(mix_id)
+        if self._yt_resolver is not None and (
+            force_refresh or any(not item.youtube_video_id for item in mix.items)
+        ):
+            mix = await self.resolve_mix_tracks(mix.id, force_refresh=force_refresh)
+
+        video_ids = tuple(item.youtube_video_id for item in mix.items if item.youtube_video_id)
+        unresolved = tuple(
+            f"{item.artist} - {item.track}" for item in mix.items if not item.youtube_video_id
+        )
+        return MixQueueUrlResult(
+            mix_id=mix.id,
+            queue_url=build_queue_url(video_ids),
+            video_ids=video_ids,
+            resolved_count=len(video_ids),
+            total_count=len(mix.items),
+            unresolved_tracks=unresolved,
+        )
+
+    async def sync_mix_to_youtube(
+        self,
+        mix_id: int,
+        *,
+        playlist_id: str | None = None,
+        privacy: str | None = None,
+        force_refresh: bool = False,
+    ) -> MixYouTubeSyncResult:
+        if self._yt_playlist is None:
+            raise DomainError("YouTube playlist sync client is not configured")
+
+        queue = await self.get_mix_queue_url(mix_id, force_refresh=force_refresh)
+        if not queue.video_ids:
+            raise NotFoundError(f"Could not resolve any YouTube Art Tracks for mix #{mix_id}")
+
+        mix = self.get_mix(mix_id)
+        profile = self._mixes.get_profile(mix.profile_slug)
+
+        target_playlist_id = (
+            (playlist_id.strip() if playlist_id and playlist_id.strip() else None)
+            or (profile.youtube_playlist_id if profile else None)
+            or mix.youtube_playlist_id
+            or (
+                self._default_daily_playlist_id
+                if mix.profile_slug == "daily" and self._default_daily_playlist_id
+                else None
+            )
+        )
+
+        playlist_title = profile.name if profile else f"Daily Mix ({mix.profile_slug})"
+        playlist_description = f"{mix.title} ({mix.mix_date}) — {mix.description}"
+        effective_privacy = (privacy or self._default_playlist_privacy).strip().lower()
+
+        sync_res = await self._yt_playlist.sync_rolling_playlist(
+            playlist_id=target_playlist_id,
+            title=playlist_title,
+            description=playlist_description,
+            privacy_status=effective_privacy,
+            video_ids=queue.video_ids,
+        )
+
+        synced_at = self._clock()
+        self._mixes.mark_mix_synced(
+            mix_id=mix.id,
+            youtube_playlist_id=sync_res.playlist_id,
+            synced_at=synced_at,
+        )
+        if profile is not None and profile.youtube_playlist_id != sync_res.playlist_id:
+            self._mixes.update_profile_playlist_id(
+                profile.slug, sync_res.playlist_id, now=synced_at
+            )
+
+        return MixYouTubeSyncResult(
+            mix_id=mix.id,
+            playlist_id=sync_res.playlist_id,
+            playlist_url=sync_res.playlist_url,
+            yt_music_url=sync_res.yt_music_url,
+            queue_url=queue.queue_url,
+            created_playlist=sync_res.created_playlist,
+            tracks_removed=sync_res.tracks_removed,
+            tracks_added=sync_res.tracks_added,
+            tracks_unresolved=len(queue.unresolved_tracks),
+            unresolved_tracks=queue.unresolved_tracks,
+            synced_at=synced_at,
+        )
+
     # --- Main generation pipeline ---
 
     async def generate_mix(
@@ -343,6 +498,8 @@ class DailyMixService:
         tag: str | None = None,
         adventurousness: float | None = None,
         size: int | None = None,
+        resolve_youtube: bool = False,
+        sync_youtube: bool = False,
     ) -> MixRecord:
         now = self._clock()
         profile = self.get_or_default_profile(profile_slug)
@@ -577,7 +734,7 @@ class DailyMixService:
             for t in ordered
         ]
 
-        return self._mixes.save_mix(
+        saved = self._mixes.save_mix(
             profile_slug=profile.slug,
             mix_date=now.date().isoformat(),
             title=title,
@@ -588,6 +745,13 @@ class DailyMixService:
             youtube_playlist_id=profile.youtube_playlist_id,
             created_at=now,
         )
+
+        if sync_youtube:
+            await self.sync_mix_to_youtube(saved.id)
+            return self.get_mix(saved.id)
+        if resolve_youtube and self._yt_resolver is not None:
+            return await self.resolve_mix_tracks(saved.id)
+        return saved
 
     # --- Step 1 helper: Cohesive Seed Cluster ---
 
@@ -714,13 +878,9 @@ class DailyMixService:
 
         return cluster, "recent_scrobbles"
 
-    async def _safe_verify_human(
-        self, artist_name: str, *, mbid: str | None = None
-    ) -> Any | None:
+    async def _safe_verify_human(self, artist_name: str, *, mbid: str | None = None) -> Any | None:
         try:
-            res = await self._verifier.verify_artist(
-                artist_name, mbid=mbid, fast_mode=True
-            )
+            res = await self._verifier.verify_artist(artist_name, mbid=mbid, fast_mode=True)
         except UpstreamError as exc:
             logger.warning("Skipping %s due to upstream verification error: %s", artist_name, exc)
             return None

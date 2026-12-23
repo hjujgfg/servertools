@@ -98,6 +98,20 @@ CREATE TABLE IF NOT EXISTS music_bridge_stats (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (bridge_strategy, bridge_genre)
 );
+
+CREATE TABLE IF NOT EXISTS music_yt_tracks (
+    artist TEXT NOT NULL,
+    track TEXT NOT NULL,
+    video_id TEXT,
+    title TEXT,
+    channel TEXT,
+    is_art_track INTEGER NOT NULL DEFAULT 0,
+    distributor TEXT,
+    released_on TEXT,
+    resolved_via TEXT,
+    resolved_at TEXT NOT NULL,
+    PRIMARY KEY (artist COLLATE NOCASE, track COLLATE NOCASE)
+);
 """
 
 
@@ -274,6 +288,28 @@ class ArtistVerdictRepository(Protocol):
     ) -> list[ArtistVerdictRecord]: ...
 
 
+@dataclass(frozen=True)
+class YouTubeTrackRecord:
+    artist: str
+    track: str
+    video_id: str | None
+    title: str | None = None
+    channel: str | None = None
+    is_art_track: bool = False
+    distributor: str | None = None
+    released_on: str | None = None
+    resolved_via: str | None = None
+    resolved_at: datetime | None = None
+
+
+class YouTubeTrackCacheRepository(Protocol):
+    def get_yt_track(self, *, artist: str, track: str) -> YouTubeTrackRecord | None: ...
+
+    def upsert_yt_track(
+        self, record: YouTubeTrackRecord, *, now: datetime | None = None
+    ) -> YouTubeTrackRecord: ...
+
+
 class MixStorageRepository(Protocol):
     def get_profile(self, slug: str) -> MixProfile | None: ...
 
@@ -282,6 +318,10 @@ class MixStorageRepository(Protocol):
     ) -> MixProfile: ...
 
     def list_profiles(self) -> list[MixProfile]: ...
+
+    def update_profile_playlist_id(
+        self, slug: str, youtube_playlist_id: str, *, now: datetime | None = None
+    ) -> None: ...
 
     def save_mix(
         self,
@@ -300,6 +340,18 @@ class MixStorageRepository(Protocol):
     def get_mix(self, mix_id: int) -> MixRecord | None: ...
 
     def get_latest_mix(self, profile_slug: str) -> MixRecord | None: ...
+
+    def update_mix_item_video_id(
+        self, *, mix_id: int, position: int, video_id: str
+    ) -> None: ...
+
+    def mark_mix_synced(
+        self,
+        *,
+        mix_id: int,
+        youtube_playlist_id: str,
+        synced_at: datetime | None = None,
+    ) -> MixRecord | None: ...
 
     def list_recent_mix_artists_and_tracks(
         self, *, since: datetime
@@ -925,3 +977,127 @@ class SqliteMusicMixRepository:
             )
             for r in rows
         ]
+
+    # --- YouTube track resolution cache & sync state ---
+
+    def get_yt_track(self, *, artist: str, track: str) -> YouTubeTrackRecord | None:
+        with sqlite_connection(self._db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT artist, track, video_id, title, channel, is_art_track,
+                       distributor, released_on, resolved_via, resolved_at
+                FROM music_yt_tracks
+                WHERE artist = ? COLLATE NOCASE AND track = ? COLLATE NOCASE
+                """,
+                (artist.strip(), track.strip()),
+            ).fetchone()
+        if row is None:
+            return None
+        return YouTubeTrackRecord(
+            artist=str(row["artist"]),
+            track=str(row["track"]),
+            video_id=str(row["video_id"]) if row["video_id"] is not None else None,
+            title=str(row["title"]) if row["title"] is not None else None,
+            channel=str(row["channel"]) if row["channel"] is not None else None,
+            is_art_track=bool(row["is_art_track"]),
+            distributor=str(row["distributor"]) if row["distributor"] is not None else None,
+            released_on=str(row["released_on"]) if row["released_on"] is not None else None,
+            resolved_via=str(row["resolved_via"]) if row["resolved_via"] is not None else None,
+            resolved_at=_parse_utc_iso(str(row["resolved_at"])),
+        )
+
+    def upsert_yt_track(
+        self, record: YouTubeTrackRecord, *, now: datetime | None = None
+    ) -> YouTubeTrackRecord:
+        ts = record.resolved_at or now or datetime.now(UTC)
+        resolved_iso = _to_utc_iso(ts)
+        with sqlite_connection(self._db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO music_yt_tracks (
+                    artist, track, video_id, title, channel, is_art_track,
+                    distributor, released_on, resolved_via, resolved_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(artist, track) DO UPDATE SET
+                    video_id = excluded.video_id,
+                    title = excluded.title,
+                    channel = excluded.channel,
+                    is_art_track = excluded.is_art_track,
+                    distributor = excluded.distributor,
+                    released_on = excluded.released_on,
+                    resolved_via = excluded.resolved_via,
+                    resolved_at = excluded.resolved_at
+                """,
+                (
+                    record.artist.strip(),
+                    record.track.strip(),
+                    record.video_id,
+                    record.title,
+                    record.channel,
+                    1 if record.is_art_track else 0,
+                    record.distributor,
+                    record.released_on,
+                    record.resolved_via,
+                    resolved_iso,
+                ),
+            )
+        return YouTubeTrackRecord(
+            artist=record.artist.strip(),
+            track=record.track.strip(),
+            video_id=record.video_id,
+            title=record.title,
+            channel=record.channel,
+            is_art_track=record.is_art_track,
+            distributor=record.distributor,
+            released_on=record.released_on,
+            resolved_via=record.resolved_via,
+            resolved_at=ts,
+        )
+
+    def update_profile_playlist_id(
+        self, slug: str, youtube_playlist_id: str, *, now: datetime | None = None
+    ) -> None:
+        clean_slug = slug.strip().lower()
+        updated_iso = _to_utc_iso(now or datetime.now(UTC))
+        with sqlite_connection(self._db_path) as conn:
+            conn.execute(
+                """
+                UPDATE music_mix_profiles
+                SET youtube_playlist_id = ?, updated_at = ?
+                WHERE slug = ?
+                """,
+                (youtube_playlist_id.strip(), updated_iso, clean_slug),
+            )
+
+    def update_mix_item_video_id(
+        self, *, mix_id: int, position: int, video_id: str
+    ) -> None:
+        with sqlite_connection(self._db_path) as conn:
+            conn.execute(
+                """
+                UPDATE music_mix_items
+                SET youtube_video_id = ?
+                WHERE mix_id = ? AND position = ?
+                """,
+                (video_id.strip(), mix_id, position),
+            )
+
+    def mark_mix_synced(
+        self,
+        *,
+        mix_id: int,
+        youtube_playlist_id: str,
+        synced_at: datetime | None = None,
+    ) -> MixRecord | None:
+        synced_iso = _to_utc_iso(synced_at or datetime.now(UTC))
+        with sqlite_connection(self._db_path) as conn:
+            conn.execute(
+                """
+                UPDATE music_mixes
+                SET youtube_playlist_id = ?, synced_at = ?
+                WHERE id = ?
+                """,
+                (youtube_playlist_id.strip(), synced_iso, mix_id),
+            )
+        return self.get_mix(mix_id)

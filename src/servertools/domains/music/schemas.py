@@ -66,6 +66,8 @@ class MixGenerateRequest(BaseModel):
     tag: str | None = None
     adventurousness: float | None = Field(default=None, ge=0.0, le=1.0)
     size: int | None = Field(default=None, ge=4, le=50)
+    resolve_youtube: bool = False
+    sync_youtube: bool = False
 
 
 class MixItemResponse(BaseModel):
@@ -92,10 +94,40 @@ class MixResponse(BaseModel):
     seed: dict[str, Any]
     adventurousness: float
     youtube_playlist_id: str | None = None
+    queue_url: str | None = None
     synced_at: str | None = None
     created_at: str
     bucket_counts: dict[str, int]
     items: list[MixItemResponse]
+
+
+class MixQueueUrlResponse(BaseModel):
+    mix_id: int
+    queue_url: str | None = None
+    video_ids: list[str]
+    resolved_count: int
+    total_count: int
+    unresolved_tracks: list[str]
+
+
+class MixYouTubeSyncRequest(BaseModel):
+    playlist_id: str | None = None
+    privacy: Literal["private", "unlisted", "public"] | None = None
+    force_refresh: bool = False
+
+
+class MixYouTubeSyncResponse(BaseModel):
+    mix_id: int
+    playlist_id: str
+    playlist_url: str
+    yt_music_url: str
+    queue_url: str | None = None
+    created_playlist: bool
+    tracks_removed: int
+    tracks_added: int
+    tracks_unresolved: int
+    unresolved_tracks: list[str]
+    synced_at: str
 
 
 class ScrobbleCreateRequest(BaseModel):

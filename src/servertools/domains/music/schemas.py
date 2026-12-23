@@ -27,6 +27,77 @@ class ArtistVerdictOverrideRequest(BaseModel):
     mbid: str | None = None
 
 
+BucketLiteral = Literal["anchor", "close_orbit", "outer_orbit", "bridge_wildcard"]
+
+
+class MixProfileUpsertRequest(BaseModel):
+    name: str = Field(min_length=1)
+    target_size: int = Field(default=16, ge=4, le=50)
+    adventurousness: float = Field(default=0.5, ge=0.0, le=1.0)
+    bucket_weights: dict[BucketLiteral, float] | None = None
+    seed_source: str = "recent_scrobbles"
+    seed_lookback_days: int = Field(default=30, ge=1, le=3650)
+    cooldown_days: int = Field(default=45, ge=0, le=365)
+    context_prompt: str | None = None
+    include_tags: list[str] = Field(default_factory=list)
+    exclude_tags: list[str] = Field(default_factory=list)
+    youtube_playlist_id: str | None = None
+
+
+class MixProfileResponse(BaseModel):
+    slug: str
+    name: str
+    target_size: int
+    adventurousness: float
+    bucket_weights: dict[str, float]
+    seed_source: str
+    seed_lookback_days: int
+    cooldown_days: int
+    context_prompt: str | None = None
+    include_tags: list[str]
+    exclude_tags: list[str]
+    youtube_playlist_id: str | None = None
+    updated_at: str | None = None
+
+
+class MixGenerateRequest(BaseModel):
+    profile: str = "daily"
+    seed_artist: str | None = None
+    tag: str | None = None
+    adventurousness: float | None = Field(default=None, ge=0.0, le=1.0)
+    size: int | None = Field(default=None, ge=4, le=50)
+
+
+class MixItemResponse(BaseModel):
+    position: int
+    artist: str
+    track: str
+    bucket: BucketLiteral
+    artist_mbid: str | None = None
+    recording_mbid: str | None = None
+    youtube_video_id: str | None = None
+    bridge_strategy: str | None = None
+    bridge_genre: str | None = None
+    reason: str | None = None
+    trace: list[str] | None = None
+    outcome: str | None = None
+
+
+class MixResponse(BaseModel):
+    id: int
+    profile_slug: str
+    mix_date: str
+    title: str
+    description: str
+    seed: dict[str, Any]
+    adventurousness: float
+    youtube_playlist_id: str | None = None
+    synced_at: str | None = None
+    created_at: str
+    bucket_counts: dict[str, int]
+    items: list[MixItemResponse]
+
+
 class ScrobbleCreateRequest(BaseModel):
     artist: str = Field(min_length=1)
     track: str = Field(min_length=1)

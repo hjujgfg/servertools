@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Body, Depends, Header, Query
 
 from servertools.core.config import Settings, get_settings
 from servertools.core.exceptions import DomainError
@@ -16,9 +16,13 @@ from servertools.core.security import (
 )
 from servertools.domains.music.mb_client import ListenBrainzClient, MusicBrainzClient
 from servertools.domains.music.mix_repository import (
+    DEFAULT_BUCKET_WEIGHTS,
     ArtistVerdictRecord,
+    MixProfile,
+    MixRecord,
     SqliteMusicMixRepository,
 )
+from servertools.domains.music.mix_service import DailyMixService
 from servertools.domains.music.repository import (
     ScrobbleRecord,
     SqliteScrobbleRepository,
@@ -31,6 +35,11 @@ from servertools.domains.music.schemas import (
     ListenBrainzSubmitRequest,
     ListenBrainzSubmitResponse,
     ListenBrainzValidateTokenResponse,
+    MixGenerateRequest,
+    MixItemResponse,
+    MixProfileResponse,
+    MixProfileUpsertRequest,
+    MixResponse,
     ScrobbleCreateRequest,
     ScrobbleResponse,
     TrackTagCreateRequest,
@@ -64,6 +73,61 @@ def _to_verdict_response(
         reason=record.reason,
         cached=cached,
         updated_at=record.updated_at.isoformat(),
+    )
+
+
+def _to_profile_response(profile: MixProfile) -> MixProfileResponse:
+    return MixProfileResponse(
+        slug=profile.slug,
+        name=profile.name,
+        target_size=profile.target_size,
+        adventurousness=profile.adventurousness,
+        bucket_weights=dict(profile.bucket_weights),
+        seed_source=profile.seed_source,
+        seed_lookback_days=profile.seed_lookback_days,
+        cooldown_days=profile.cooldown_days,
+        context_prompt=profile.context_prompt,
+        include_tags=list(profile.include_tags),
+        exclude_tags=list(profile.exclude_tags),
+        youtube_playlist_id=profile.youtube_playlist_id,
+        updated_at=profile.updated_at.isoformat() if profile.updated_at else None,
+    )
+
+
+def _to_mix_response(mix: MixRecord) -> MixResponse:
+    bucket_counts: dict[str, int] = {}
+    items: list[MixItemResponse] = []
+    for item in mix.items:
+        bucket_counts[item.bucket] = bucket_counts.get(item.bucket, 0) + 1
+        items.append(
+            MixItemResponse(
+                position=item.position,
+                artist=item.artist,
+                track=item.track,
+                bucket=item.bucket,
+                artist_mbid=item.artist_mbid,
+                recording_mbid=item.recording_mbid,
+                youtube_video_id=item.youtube_video_id,
+                bridge_strategy=item.bridge_strategy,
+                bridge_genre=item.bridge_genre,
+                reason=item.reason,
+                trace=list(item.trace) if item.trace else None,
+                outcome=item.outcome,
+            )
+        )
+    return MixResponse(
+        id=mix.id,
+        profile_slug=mix.profile_slug,
+        mix_date=mix.mix_date,
+        title=mix.title,
+        description=mix.description,
+        seed=mix.seed,
+        adventurousness=mix.adventurousness,
+        youtube_playlist_id=mix.youtube_playlist_id,
+        synced_at=mix.synced_at.isoformat() if mix.synced_at else None,
+        created_at=mix.created_at.isoformat(),
+        bucket_counts=bucket_counts,
+        items=items,
     )
 
 
@@ -117,6 +181,56 @@ async def get_verifier_service(
         )
 
 
+async def get_mix_service(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> AsyncIterator[DailyMixService]:
+    mix_repo = SqliteMusicMixRepository(settings.db_path)
+    scrobble_repo = SqliteScrobbleRepository(settings.db_path)
+    tag_repo = SqliteTrackTagRepository(settings.db_path)
+    async with httpx.AsyncClient(timeout=25.0) as http_client:
+        mb_client = MusicBrainzClient(
+            http_client=http_client,
+            user_agent=settings.musicbrainz_user_agent,
+            cache=mix_repo,
+        )
+        lb_client = ListenBrainzClient(
+            http_client=http_client,
+            user_agent=settings.musicbrainz_user_agent,
+            base_url=settings.listenbrainz_base_url,
+            labs_base_url=settings.listenbrainz_labs_base_url,
+            token=settings.listenbrainz_token,
+            similar_artists_algorithm=settings.listenbrainz_similar_artists_algorithm,
+            similar_recordings_algorithm=settings.listenbrainz_similar_recordings_algorithm,
+            cache=mix_repo,
+        )
+        llm_client = (
+            DeepInfraClient(
+                api_key=settings.deepinfra_api_key,
+                model=settings.deepinfra_model,
+                http_client=http_client,
+            )
+            if settings.deepinfra_api_key
+            else None
+        )
+        verifier = ArtistVerificationService(
+            mb_client=mb_client,
+            lb_client=lb_client,
+            repository=mix_repo,
+            llm_client=llm_client,
+        )
+        yield DailyMixService(
+            scrobble_repo=scrobble_repo,
+            tag_repo=tag_repo,
+            mix_repo=mix_repo,
+            verdict_repo=mix_repo,
+            mb_client=mb_client,
+            lb_client=lb_client,
+            verifier=verifier,
+            llm_client=llm_client,
+            default_mix_size=settings.music_default_mix_size,
+        )
+
+
 def get_scrobble_service(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> ScrobbleService:
@@ -131,9 +245,7 @@ def get_track_tag_service(
     return TrackTagService(repository=repo)
 
 
-def _to_tag_response(
-    record: TrackTagRecord, *, created: bool | None = None
-) -> TrackTagResponse:
+def _to_tag_response(record: TrackTagRecord, *, created: bool | None = None) -> TrackTagResponse:
     return TrackTagResponse(
         artist=record.artist,
         track=record.track,
@@ -191,6 +303,117 @@ async def list_artist_verdicts(
 ) -> list[ArtistVerdictResponse]:
     records = service.list_verdicts(verdict=verdict, limit=limit)
     return [_to_verdict_response(rec) for rec in records]
+
+
+@router.post(
+    "/mixes/generate",
+    response_model=MixResponse,
+    response_model_exclude_none=True,
+)
+async def generate_mix(
+    service: Annotated[DailyMixService, Depends(get_mix_service)],
+    body: Annotated[MixGenerateRequest | None, Body()] = None,
+    profile: Annotated[str | None, Query(description="Mix profile slug (default 'daily')")] = None,
+    seed_artist: Annotated[str | None, Query(description="Override seed artist name")] = None,
+    tag: Annotated[str | None, Query(description="Override seed genre/tag")] = None,
+    adventurousness: Annotated[
+        float | None, Query(ge=0.0, le=1.0, description="Override 0.0 (safe) .. 1.0 (wild)")
+    ] = None,
+    size: Annotated[int | None, Query(ge=4, le=50, description="Override track count")] = None,
+) -> MixResponse:
+    effective_profile = profile or (body.profile if body else "daily")
+    effective_seed_artist = (
+        seed_artist if seed_artist is not None else (body.seed_artist if body else None)
+    )
+    effective_tag = tag if tag is not None else (body.tag if body else None)
+    effective_adv = (
+        adventurousness if adventurousness is not None else (body.adventurousness if body else None)
+    )
+    effective_size = size if size is not None else (body.size if body else None)
+
+    mix = await service.generate_mix(
+        profile_slug=effective_profile,
+        seed_artist=effective_seed_artist,
+        tag=effective_tag,
+        adventurousness=effective_adv,
+        size=effective_size,
+    )
+    return _to_mix_response(mix)
+
+
+@router.get(
+    "/mixes/latest",
+    response_model=MixResponse,
+    response_model_exclude_none=True,
+)
+async def get_latest_mix(
+    service: Annotated[DailyMixService, Depends(get_mix_service)],
+    profile: Annotated[str, Query(description="Mix profile slug")] = "daily",
+) -> MixResponse:
+    mix = service.get_latest_mix(profile_slug=profile)
+    return _to_mix_response(mix)
+
+
+@router.get(
+    "/mixes/{mix_id}",
+    response_model=MixResponse,
+    response_model_exclude_none=True,
+)
+async def get_mix_by_id(
+    mix_id: int,
+    service: Annotated[DailyMixService, Depends(get_mix_service)],
+) -> MixResponse:
+    mix = service.get_mix(mix_id)
+    return _to_mix_response(mix)
+
+
+@router.get(
+    "/profiles",
+    response_model=list[MixProfileResponse],
+    response_model_exclude_none=True,
+)
+async def list_mix_profiles(
+    service: Annotated[DailyMixService, Depends(get_mix_service)],
+) -> list[MixProfileResponse]:
+    profiles = service.list_profiles()
+    return [_to_profile_response(p) for p in profiles]
+
+
+@router.put(
+    "/profiles/{slug}",
+    response_model=MixProfileResponse,
+    response_model_exclude_none=True,
+)
+async def upsert_mix_profile(
+    slug: str,
+    body: MixProfileUpsertRequest,
+    service: Annotated[DailyMixService, Depends(get_mix_service)],
+) -> MixProfileResponse:
+    weights = (
+        {
+            k: float(body.bucket_weights.get(k, DEFAULT_BUCKET_WEIGHTS[k]))
+            for k in DEFAULT_BUCKET_WEIGHTS
+        }
+        if body.bucket_weights is not None
+        else dict(DEFAULT_BUCKET_WEIGHTS)
+    )
+    saved = service.upsert_profile(
+        MixProfile(
+            slug=slug,
+            name=body.name,
+            target_size=body.target_size,
+            adventurousness=body.adventurousness,
+            bucket_weights=weights,
+            seed_source=body.seed_source,
+            seed_lookback_days=body.seed_lookback_days,
+            cooldown_days=body.cooldown_days,
+            context_prompt=body.context_prompt,
+            include_tags=tuple(body.include_tags),
+            exclude_tags=tuple(body.exclude_tags),
+            youtube_playlist_id=body.youtube_playlist_id,
+        )
+    )
+    return _to_profile_response(saved)
 
 
 @router.post(

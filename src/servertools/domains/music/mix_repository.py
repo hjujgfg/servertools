@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -9,6 +9,14 @@ from servertools.core.db import sqlite_connection
 
 VerdictValue = Literal["human", "suspect", "ai_slop"]
 VerdictSource = Literal["provenance_rules", "llm", "manual", "blocklist"]
+BucketName = Literal["anchor", "close_orbit", "outer_orbit", "bridge_wildcard"]
+
+DEFAULT_BUCKET_WEIGHTS: dict[str, float] = {
+    "anchor": 0.20,
+    "close_orbit": 0.35,
+    "outer_orbit": 0.25,
+    "bridge_wildcard": 0.20,
+}
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS music_entity_cache (
@@ -37,11 +45,68 @@ CREATE INDEX IF NOT EXISTS idx_artist_verdicts_mbid
     ON artist_verdicts(mbid);
 CREATE INDEX IF NOT EXISTS idx_artist_verdicts_verdict
     ON artist_verdicts(verdict);
+
+CREATE TABLE IF NOT EXISTS music_mix_profiles (
+    slug TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    youtube_playlist_id TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS music_mixes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_slug TEXT NOT NULL,
+    mix_date TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    seed_json TEXT NOT NULL,
+    adventurousness REAL NOT NULL,
+    youtube_playlist_id TEXT,
+    synced_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_music_mixes_profile_created
+    ON music_mixes(profile_slug, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS music_mix_items (
+    mix_id INTEGER NOT NULL REFERENCES music_mixes(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    artist TEXT NOT NULL,
+    track TEXT NOT NULL,
+    artist_mbid TEXT,
+    recording_mbid TEXT,
+    youtube_video_id TEXT,
+    bucket TEXT NOT NULL,
+    bridge_strategy TEXT,
+    bridge_genre TEXT,
+    reason TEXT,
+    trace_json TEXT,
+    outcome TEXT,
+    PRIMARY KEY (mix_id, position)
+);
+CREATE INDEX IF NOT EXISTS idx_music_mix_items_artist
+    ON music_mix_items(artist COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS music_bridge_stats (
+    bridge_strategy TEXT NOT NULL,
+    bridge_genre TEXT NOT NULL,
+    shown_count INTEGER NOT NULL DEFAULT 0,
+    played_count INTEGER NOT NULL DEFAULT 0,
+    loved_count INTEGER NOT NULL DEFAULT 0,
+    skipped_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (bridge_strategy, bridge_genre)
+);
 """
 
 
 def normalize_artist_key(name: str) -> str:
     return " ".join(name.strip().split()).casefold()
+
+
+def normalize_track_key(artist: str, track: str) -> tuple[str, str]:
+    return (normalize_artist_key(artist), " ".join(track.strip().split()).casefold())
 
 
 def _to_utc_iso(dt: datetime) -> str:
@@ -72,6 +137,94 @@ class ArtistVerdictRecord:
     source: VerdictSource
     signals: dict[str, Any]
     reason: str | None
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class MixProfile:
+    slug: str
+    name: str
+    target_size: int = 16
+    adventurousness: float = 0.5
+    bucket_weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_BUCKET_WEIGHTS))
+    seed_source: str = "recent_scrobbles"
+    seed_lookback_days: int = 30
+    cooldown_days: int = 45
+    context_prompt: str | None = None
+    include_tags: tuple[str, ...] = ()
+    exclude_tags: tuple[str, ...] = ()
+    youtube_playlist_id: str | None = None
+    updated_at: datetime | None = None
+
+
+def default_daily_profile(*, default_size: int = 16) -> MixProfile:
+    return MixProfile(
+        slug="daily",
+        name="Daily Mix (servertools)",
+        target_size=default_size,
+        adventurousness=0.5,
+        bucket_weights=dict(DEFAULT_BUCKET_WEIGHTS),
+        seed_source="recent_scrobbles",
+        seed_lookback_days=30,
+        cooldown_days=45,
+    )
+
+
+@dataclass(frozen=True)
+class MixItemInput:
+    artist: str
+    track: str
+    bucket: BucketName
+    artist_mbid: str | None = None
+    recording_mbid: str | None = None
+    youtube_video_id: str | None = None
+    bridge_strategy: str | None = None
+    bridge_genre: str | None = None
+    reason: str | None = None
+    trace: tuple[str, ...] = ()
+    outcome: str | None = None
+
+
+@dataclass(frozen=True)
+class MixItemRecord:
+    mix_id: int
+    position: int
+    artist: str
+    track: str
+    bucket: BucketName
+    artist_mbid: str | None = None
+    recording_mbid: str | None = None
+    youtube_video_id: str | None = None
+    bridge_strategy: str | None = None
+    bridge_genre: str | None = None
+    reason: str | None = None
+    trace: tuple[str, ...] = ()
+    outcome: str | None = None
+
+
+@dataclass(frozen=True)
+class MixRecord:
+    id: int
+    profile_slug: str
+    mix_date: str
+    title: str
+    description: str
+    seed: dict[str, Any]
+    adventurousness: float
+    youtube_playlist_id: str | None
+    synced_at: datetime | None
+    created_at: datetime
+    items: tuple[MixItemRecord, ...]
+
+
+@dataclass(frozen=True)
+class BridgeStatRecord:
+    bridge_strategy: str
+    bridge_genre: str
+    shown_count: int
+    played_count: int
+    loved_count: int
+    skipped_count: int
     updated_at: datetime
 
 
@@ -121,6 +274,42 @@ class ArtistVerdictRepository(Protocol):
     ) -> list[ArtistVerdictRecord]: ...
 
 
+class MixStorageRepository(Protocol):
+    def get_profile(self, slug: str) -> MixProfile | None: ...
+
+    def upsert_profile(
+        self, profile: MixProfile, *, now: datetime | None = None
+    ) -> MixProfile: ...
+
+    def list_profiles(self) -> list[MixProfile]: ...
+
+    def save_mix(
+        self,
+        *,
+        profile_slug: str,
+        mix_date: str,
+        title: str,
+        description: str,
+        seed: dict[str, Any],
+        adventurousness: float,
+        items: list[MixItemInput],
+        youtube_playlist_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> MixRecord: ...
+
+    def get_mix(self, mix_id: int) -> MixRecord | None: ...
+
+    def get_latest_mix(self, profile_slug: str) -> MixRecord | None: ...
+
+    def list_recent_mix_artists_and_tracks(
+        self, *, since: datetime
+    ) -> tuple[set[str], set[tuple[str, str]]]: ...
+
+    def list_recent_primary_seed_artists(self, *, since: datetime) -> set[str]: ...
+
+    def list_bridge_stats(self) -> list[BridgeStatRecord]: ...
+
+
 def _row_to_verdict(row: sqlite3.Row) -> ArtistVerdictRecord:
     raw_signals = str(row["signals_json"])
     try:
@@ -142,8 +331,99 @@ def _row_to_verdict(row: sqlite3.Row) -> ArtistVerdictRecord:
     )
 
 
+def _row_to_profile(row: sqlite3.Row) -> MixProfile:
+    try:
+        cfg = json.loads(str(row["config_json"]))
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except ValueError:
+        cfg = {}
+
+    raw_weights = cfg.get("bucket_weights")
+    if isinstance(raw_weights, dict):
+        bucket_weights = {
+            k: float(raw_weights.get(k, DEFAULT_BUCKET_WEIGHTS[k]))
+            for k in DEFAULT_BUCKET_WEIGHTS
+        }
+    else:
+        bucket_weights = dict(DEFAULT_BUCKET_WEIGHTS)
+
+    return MixProfile(
+        slug=str(row["slug"]),
+        name=str(row["name"]),
+        target_size=int(cfg.get("target_size", 16)),
+        adventurousness=float(cfg.get("adventurousness", 0.5)),
+        bucket_weights=bucket_weights,
+        seed_source=str(cfg.get("seed_source", "recent_scrobbles")),
+        seed_lookback_days=int(cfg.get("seed_lookback_days", 30)),
+        cooldown_days=int(cfg.get("cooldown_days", 45)),
+        context_prompt=(
+            str(cfg["context_prompt"]) if cfg.get("context_prompt") is not None else None
+        ),
+        include_tags=tuple(str(t) for t in (cfg.get("include_tags") or []) if str(t).strip()),
+        exclude_tags=tuple(str(t) for t in (cfg.get("exclude_tags") or []) if str(t).strip()),
+        youtube_playlist_id=(
+            str(row["youtube_playlist_id"]) if row["youtube_playlist_id"] is not None else None
+        ),
+        updated_at=_parse_utc_iso(str(row["updated_at"])),
+    )
+
+
+def _row_to_mix_item(row: sqlite3.Row) -> MixItemRecord:
+    raw_trace = row["trace_json"]
+    trace: tuple[str, ...] = ()
+    if raw_trace:
+        try:
+            parsed = json.loads(str(raw_trace))
+            if isinstance(parsed, list):
+                trace = tuple(str(x) for x in parsed)
+        except ValueError:
+            trace = ()
+    return MixItemRecord(
+        mix_id=int(row["mix_id"]),
+        position=int(row["position"]),
+        artist=str(row["artist"]),
+        track=str(row["track"]),
+        bucket=row["bucket"],
+        artist_mbid=str(row["artist_mbid"]) if row["artist_mbid"] is not None else None,
+        recording_mbid=str(row["recording_mbid"]) if row["recording_mbid"] is not None else None,
+        youtube_video_id=(
+            str(row["youtube_video_id"]) if row["youtube_video_id"] is not None else None
+        ),
+        bridge_strategy=str(row["bridge_strategy"]) if row["bridge_strategy"] is not None else None,
+        bridge_genre=str(row["bridge_genre"]) if row["bridge_genre"] is not None else None,
+        reason=str(row["reason"]) if row["reason"] is not None else None,
+        trace=trace,
+        outcome=str(row["outcome"]) if row["outcome"] is not None else None,
+    )
+
+
+def _row_to_mix(row: sqlite3.Row, item_rows: list[sqlite3.Row]) -> MixRecord:
+    try:
+        seed = json.loads(str(row["seed_json"]))
+        if not isinstance(seed, dict):
+            seed = {}
+    except ValueError:
+        seed = {}
+    return MixRecord(
+        id=int(row["id"]),
+        profile_slug=str(row["profile_slug"]),
+        mix_date=str(row["mix_date"]),
+        title=str(row["title"]),
+        description=str(row["description"]),
+        seed=seed,
+        adventurousness=float(row["adventurousness"]),
+        youtube_playlist_id=(
+            str(row["youtube_playlist_id"]) if row["youtube_playlist_id"] is not None else None
+        ),
+        synced_at=_parse_utc_iso(str(row["synced_at"])) if row["synced_at"] else None,
+        created_at=_parse_utc_iso(str(row["created_at"])),
+        items=tuple(_row_to_mix_item(r) for r in item_rows),
+    )
+
+
 class SqliteMusicMixRepository:
-    """SQLite-backed persistence for music entity caches and Anti-AI-Slop artist verdicts."""
+    """SQLite-backed persistence for music caches, verdicts, mix profiles, and generated mixes."""
 
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = db_path
@@ -152,6 +432,8 @@ class SqliteMusicMixRepository:
     def _init_schema(self) -> None:
         with sqlite_connection(self._db_path) as conn:
             conn.executescript(_SCHEMA_SQL)
+
+    # --- Entity cache ---
 
     def get_cached(
         self,
@@ -225,6 +507,8 @@ class SqliteMusicMixRepository:
                 (namespace, cache_key),
             )
         return cur.rowcount > 0
+
+    # --- Artist verdicts ---
 
     def get_verdict(self, artist_key: str) -> ArtistVerdictRecord | None:
         key = normalize_artist_key(artist_key)
@@ -346,3 +630,298 @@ class SqliteMusicMixRepository:
                     (limit,),
                 ).fetchall()
         return [_row_to_verdict(row) for row in rows]
+
+    # --- Mix profiles ---
+
+    def get_profile(self, slug: str) -> MixProfile | None:
+        clean_slug = slug.strip().lower()
+        if not clean_slug:
+            return None
+        with sqlite_connection(self._db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT slug, name, config_json, youtube_playlist_id, updated_at
+                FROM music_mix_profiles
+                WHERE slug = ?
+                """,
+                (clean_slug,),
+            ).fetchone()
+        return _row_to_profile(row) if row is not None else None
+
+    def upsert_profile(
+        self, profile: MixProfile, *, now: datetime | None = None
+    ) -> MixProfile:
+        clean_slug = profile.slug.strip().lower()
+        ts = now or datetime.now(UTC)
+        updated_iso = _to_utc_iso(ts)
+        config = {
+            "target_size": int(profile.target_size),
+            "adventurousness": float(profile.adventurousness),
+            "bucket_weights": {
+                k: float(profile.bucket_weights.get(k, DEFAULT_BUCKET_WEIGHTS[k]))
+                for k in DEFAULT_BUCKET_WEIGHTS
+            },
+            "seed_source": profile.seed_source.strip() or "recent_scrobbles",
+            "seed_lookback_days": int(profile.seed_lookback_days),
+            "cooldown_days": int(profile.cooldown_days),
+            "context_prompt": profile.context_prompt,
+            "include_tags": list(profile.include_tags),
+            "exclude_tags": list(profile.exclude_tags),
+        }
+        config_json = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
+        playlist_id = (
+            profile.youtube_playlist_id.strip()
+            if profile.youtube_playlist_id and profile.youtube_playlist_id.strip()
+            else None
+        )
+        with sqlite_connection(self._db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO music_mix_profiles (
+                    slug, name, config_json, youtube_playlist_id, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    name = excluded.name,
+                    config_json = excluded.config_json,
+                    youtube_playlist_id = excluded.youtube_playlist_id,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_slug, profile.name.strip(), config_json, playlist_id, updated_iso),
+            )
+            row = conn.execute(
+                """
+                SELECT slug, name, config_json, youtube_playlist_id, updated_at
+                FROM music_mix_profiles
+                WHERE slug = ?
+                """,
+                (clean_slug,),
+            ).fetchone()
+        return _row_to_profile(row)
+
+    def list_profiles(self) -> list[MixProfile]:
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT slug, name, config_json, youtube_playlist_id, updated_at
+                FROM music_mix_profiles
+                ORDER BY slug ASC
+                """
+            ).fetchall()
+        return [_row_to_profile(row) for row in rows]
+
+    # --- Mixes & items ---
+
+    def save_mix(
+        self,
+        *,
+        profile_slug: str,
+        mix_date: str,
+        title: str,
+        description: str,
+        seed: dict[str, Any],
+        adventurousness: float,
+        items: list[MixItemInput],
+        youtube_playlist_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> MixRecord:
+        ts = created_at or datetime.now(UTC)
+        created_iso = _to_utc_iso(ts)
+        seed_json = json.dumps(seed, ensure_ascii=False, separators=(",", ":"))
+
+        with sqlite_connection(self._db_path) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO music_mixes (
+                    profile_slug, mix_date, title, description, seed_json,
+                    adventurousness, youtube_playlist_id, synced_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    profile_slug.strip().lower(),
+                    mix_date,
+                    title.strip(),
+                    description.strip(),
+                    seed_json,
+                    float(adventurousness),
+                    youtube_playlist_id,
+                    created_iso,
+                ),
+            )
+            mix_id = int(cur.lastrowid)
+            for position, item in enumerate(items, start=1):
+                trace_json = (
+                    json.dumps(list(item.trace), ensure_ascii=False, separators=(",", ":"))
+                    if item.trace
+                    else None
+                )
+                conn.execute(
+                    """
+                    INSERT INTO music_mix_items (
+                        mix_id, position, artist, track, artist_mbid, recording_mbid,
+                        youtube_video_id, bucket, bridge_strategy, bridge_genre,
+                        reason, trace_json, outcome
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mix_id,
+                        position,
+                        item.artist,
+                        item.track,
+                        item.artist_mbid,
+                        item.recording_mbid,
+                        item.youtube_video_id,
+                        item.bucket,
+                        item.bridge_strategy,
+                        item.bridge_genre,
+                        item.reason,
+                        trace_json,
+                        item.outcome,
+                    ),
+                )
+            mix_row = conn.execute(
+                """
+                SELECT id, profile_slug, mix_date, title, description, seed_json,
+                       adventurousness, youtube_playlist_id, synced_at, created_at
+                FROM music_mixes
+                WHERE id = ?
+                """,
+                (mix_id,),
+            ).fetchone()
+            item_rows = conn.execute(
+                """
+                SELECT mix_id, position, artist, track, artist_mbid, recording_mbid,
+                       youtube_video_id, bucket, bridge_strategy, bridge_genre,
+                       reason, trace_json, outcome
+                FROM music_mix_items
+                WHERE mix_id = ?
+                ORDER BY position ASC
+                """,
+                (mix_id,),
+            ).fetchall()
+        return _row_to_mix(mix_row, item_rows)
+
+    def get_mix(self, mix_id: int) -> MixRecord | None:
+        with sqlite_connection(self._db_path) as conn:
+            mix_row = conn.execute(
+                """
+                SELECT id, profile_slug, mix_date, title, description, seed_json,
+                       adventurousness, youtube_playlist_id, synced_at, created_at
+                FROM music_mixes
+                WHERE id = ?
+                """,
+                (mix_id,),
+            ).fetchone()
+            if mix_row is None:
+                return None
+            item_rows = conn.execute(
+                """
+                SELECT mix_id, position, artist, track, artist_mbid, recording_mbid,
+                       youtube_video_id, bucket, bridge_strategy, bridge_genre,
+                       reason, trace_json, outcome
+                FROM music_mix_items
+                WHERE mix_id = ?
+                ORDER BY position ASC
+                """,
+                (mix_id,),
+            ).fetchall()
+        return _row_to_mix(mix_row, item_rows)
+
+    def get_latest_mix(self, profile_slug: str) -> MixRecord | None:
+        clean_slug = profile_slug.strip().lower()
+        with sqlite_connection(self._db_path) as conn:
+            mix_row = conn.execute(
+                """
+                SELECT id, profile_slug, mix_date, title, description, seed_json,
+                       adventurousness, youtube_playlist_id, synced_at, created_at
+                FROM music_mixes
+                WHERE profile_slug = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (clean_slug,),
+            ).fetchone()
+            if mix_row is None:
+                return None
+            item_rows = conn.execute(
+                """
+                SELECT mix_id, position, artist, track, artist_mbid, recording_mbid,
+                       youtube_video_id, bucket, bridge_strategy, bridge_genre,
+                       reason, trace_json, outcome
+                FROM music_mix_items
+                WHERE mix_id = ?
+                ORDER BY position ASC
+                """,
+                (int(mix_row["id"]),),
+            ).fetchall()
+        return _row_to_mix(mix_row, item_rows)
+
+    def list_recent_mix_artists_and_tracks(
+        self, *, since: datetime
+    ) -> tuple[set[str], set[tuple[str, str]]]:
+        since_iso = _to_utc_iso(since)
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT i.artist, i.track
+                FROM music_mix_items i
+                JOIN music_mixes m ON m.id = i.mix_id
+                WHERE m.created_at >= ?
+                """,
+                (since_iso,),
+            ).fetchall()
+        artists: set[str] = set()
+        tracks: set[tuple[str, str]] = set()
+        for row in rows:
+            a_key, t_key = normalize_track_key(str(row["artist"]), str(row["track"]))
+            artists.add(a_key)
+            tracks.add((a_key, t_key))
+        return artists, tracks
+
+    def list_recent_primary_seed_artists(self, *, since: datetime) -> set[str]:
+        since_iso = _to_utc_iso(since)
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT seed_json
+                FROM music_mixes
+                WHERE created_at >= ?
+                """,
+                (since_iso,),
+            ).fetchall()
+        primaries: set[str] = set()
+        for row in rows:
+            try:
+                seed = json.loads(str(row["seed_json"]))
+            except ValueError:
+                continue
+            if isinstance(seed, dict):
+                primary = seed.get("primary_artist")
+                if isinstance(primary, str) and primary.strip():
+                    primaries.add(normalize_artist_key(primary))
+        return primaries
+
+    def list_bridge_stats(self) -> list[BridgeStatRecord]:
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT bridge_strategy, bridge_genre, shown_count, played_count,
+                       loved_count, skipped_count, updated_at
+                FROM music_bridge_stats
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+        return [
+            BridgeStatRecord(
+                bridge_strategy=str(r["bridge_strategy"]),
+                bridge_genre=str(r["bridge_genre"]),
+                shown_count=int(r["shown_count"]),
+                played_count=int(r["played_count"]),
+                loved_count=int(r["loved_count"]),
+                skipped_count=int(r["skipped_count"]),
+                updated_at=_parse_utc_iso(str(r["updated_at"])),
+            )
+            for r in rows
+        ]

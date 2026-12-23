@@ -1,4 +1,5 @@
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -161,6 +162,71 @@ class SqliteScrobbleRepository:
             ).fetchall()
         return [_row_to_record(row) for row in rows]
 
+    def list_window(
+        self,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 1000,
+    ) -> list[ScrobbleRecord]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if since is not None:
+            clauses.append("played_at >= ?")
+            params.append(_to_utc_iso(since))
+        if until is not None:
+            clauses.append("played_at <= ?")
+            params.append(_to_utc_iso(until))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, artist, track, album, played_at, created_at
+                FROM scrobbles
+                {where}
+                ORDER BY played_at DESC, id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+    def get_artist_play_counts(self) -> dict[str, int]:
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT LOWER(TRIM(artist)) AS artist_key, COUNT(*) AS cnt
+                FROM scrobbles
+                GROUP BY LOWER(TRIM(artist))
+                """
+            ).fetchall()
+        return {str(row["artist_key"]): int(row["cnt"]) for row in rows}
+
+    def get_played_track_keys(
+        self, *, since: datetime | None = None
+    ) -> set[tuple[str, str]]:
+        with sqlite_connection(self._db_path) as conn:
+            if since is not None:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT LOWER(TRIM(artist)) AS artist_key,
+                                    LOWER(TRIM(track)) AS track_key
+                    FROM scrobbles
+                    WHERE played_at >= ?
+                    """,
+                    (_to_utc_iso(since),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT LOWER(TRIM(artist)) AS artist_key,
+                                    LOWER(TRIM(track)) AS track_key
+                    FROM scrobbles
+                    """
+                ).fetchall()
+        return {(str(row["artist_key"]), str(row["track_key"])) for row in rows}
+
 
 def _row_to_tag_record(row: sqlite3.Row) -> TrackTagRecord:
     return TrackTagRecord(
@@ -249,5 +315,25 @@ class SqliteTrackTagRepository:
                 LIMIT ?
                 """,
                 (tag, limit),
+            ).fetchall()
+        return [_row_to_tag_record(row) for row in rows]
+
+    def list_tracks_by_tags(
+        self, *, tags: Sequence[str], limit: int = 500
+    ) -> list[TrackTagRecord]:
+        clean = [t.strip().lower() for t in tags if t.strip()]
+        if not clean:
+            return []
+        placeholders = ",".join("?" for _ in clean)
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT artist, track, tag, created_at
+                FROM track_tags
+                WHERE LOWER(tag) IN ({placeholders})
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (*clean, limit),
             ).fetchall()
         return [_row_to_tag_record(row) for row in rows]

@@ -353,6 +353,18 @@ class MixStorageRepository(Protocol):
         synced_at: datetime | None = None,
     ) -> MixRecord | None: ...
 
+    def list_mixes_since(
+        self,
+        *,
+        since: datetime,
+        profile_slug: str | None = None,
+        limit: int = 100,
+    ) -> list[MixRecord]: ...
+
+    def update_mix_item_outcome(
+        self, *, mix_id: int, position: int, outcome: str
+    ) -> None: ...
+
     def list_recent_mix_artists_and_tracks(
         self, *, since: datetime
     ) -> tuple[set[str], set[tuple[str, str]]]: ...
@@ -360,6 +372,10 @@ class MixStorageRepository(Protocol):
     def list_recent_primary_seed_artists(self, *, since: datetime) -> set[str]: ...
 
     def list_bridge_stats(self) -> list[BridgeStatRecord]: ...
+
+    def rebuild_bridge_stats(
+        self, *, now: datetime | None = None
+    ) -> list[BridgeStatRecord]: ...
 
 
 def _row_to_verdict(row: sqlite3.Row) -> ArtistVerdictRecord:
@@ -955,6 +971,69 @@ class SqliteMusicMixRepository:
                     primaries.add(normalize_artist_key(primary))
         return primaries
 
+    def list_mixes_since(
+        self,
+        *,
+        since: datetime,
+        profile_slug: str | None = None,
+        limit: int = 100,
+    ) -> list[MixRecord]:
+        since_iso = _to_utc_iso(since)
+        with sqlite_connection(self._db_path) as conn:
+            if profile_slug is not None and profile_slug.strip():
+                mix_rows = conn.execute(
+                    """
+                    SELECT id, profile_slug, mix_date, title, description, seed_json,
+                           adventurousness, youtube_playlist_id, synced_at, created_at
+                    FROM music_mixes
+                    WHERE created_at >= ? AND profile_slug = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (since_iso, profile_slug.strip().lower(), limit),
+                ).fetchall()
+            else:
+                mix_rows = conn.execute(
+                    """
+                    SELECT id, profile_slug, mix_date, title, description, seed_json,
+                           adventurousness, youtube_playlist_id, synced_at, created_at
+                    FROM music_mixes
+                    WHERE created_at >= ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (since_iso, limit),
+                ).fetchall()
+
+            mixes: list[MixRecord] = []
+            for mix_row in mix_rows:
+                item_rows = conn.execute(
+                    """
+                    SELECT mix_id, position, artist, track, artist_mbid, recording_mbid,
+                           youtube_video_id, bucket, bridge_strategy, bridge_genre,
+                           reason, trace_json, outcome
+                    FROM music_mix_items
+                    WHERE mix_id = ?
+                    ORDER BY position ASC
+                    """,
+                    (int(mix_row["id"]),),
+                ).fetchall()
+                mixes.append(_row_to_mix(mix_row, item_rows))
+        return mixes
+
+    def update_mix_item_outcome(
+        self, *, mix_id: int, position: int, outcome: str
+    ) -> None:
+        with sqlite_connection(self._db_path) as conn:
+            conn.execute(
+                """
+                UPDATE music_mix_items
+                SET outcome = ?
+                WHERE mix_id = ? AND position = ?
+                """,
+                (outcome.strip(), mix_id, position),
+            )
+
     def list_bridge_stats(self) -> list[BridgeStatRecord]:
         with sqlite_connection(self._db_path) as conn:
             rows = conn.execute(
@@ -962,7 +1041,9 @@ class SqliteMusicMixRepository:
                 SELECT bridge_strategy, bridge_genre, shown_count, played_count,
                        loved_count, skipped_count, updated_at
                 FROM music_bridge_stats
-                ORDER BY updated_at DESC
+                ORDER BY (loved_count * 2 + played_count - skipped_count) DESC,
+                         shown_count DESC,
+                         bridge_genre ASC
                 """
             ).fetchall()
         return [
@@ -977,6 +1058,51 @@ class SqliteMusicMixRepository:
             )
             for r in rows
         ]
+
+    def rebuild_bridge_stats(
+        self, *, now: datetime | None = None
+    ) -> list[BridgeStatRecord]:
+        updated_iso = _to_utc_iso(now or datetime.now(UTC))
+        with sqlite_connection(self._db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    bridge_strategy,
+                    LOWER(TRIM(bridge_genre)) AS norm_genre,
+                    COUNT(*) AS shown_count,
+                    SUM(CASE WHEN outcome IN ('played', 'loved') THEN 1 ELSE 0 END) AS played_count,
+                    SUM(CASE WHEN outcome = 'loved' THEN 1 ELSE 0 END) AS loved_count,
+                    SUM(CASE WHEN outcome IN ('skipped', 'ai_slop') THEN 1 ELSE 0 END)
+                        AS skipped_count
+                FROM music_mix_items
+                WHERE bridge_strategy IS NOT NULL
+                  AND TRIM(bridge_strategy) != ''
+                  AND bridge_genre IS NOT NULL
+                  AND TRIM(bridge_genre) != ''
+                GROUP BY bridge_strategy, LOWER(TRIM(bridge_genre))
+                """
+            ).fetchall()
+            conn.execute("DELETE FROM music_bridge_stats")
+            for row in rows:
+                conn.execute(
+                    """
+                    INSERT INTO music_bridge_stats (
+                        bridge_strategy, bridge_genre, shown_count, played_count,
+                        loved_count, skipped_count, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(row["bridge_strategy"]),
+                        str(row["norm_genre"]),
+                        int(row["shown_count"]),
+                        int(row["played_count"] or 0),
+                        int(row["loved_count"] or 0),
+                        int(row["skipped_count"] or 0),
+                        updated_iso,
+                    ),
+                )
+        return self.list_bridge_stats()
 
     # --- YouTube track resolution cache & sync state ---
 

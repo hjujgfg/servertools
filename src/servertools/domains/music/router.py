@@ -18,6 +18,7 @@ from servertools.domains.music.mb_client import ListenBrainzClient, MusicBrainzC
 from servertools.domains.music.mix_repository import (
     DEFAULT_BUCKET_WEIGHTS,
     ArtistVerdictRecord,
+    BridgeStatRecord,
     MixProfile,
     MixRecord,
     SqliteMusicMixRepository,
@@ -32,6 +33,9 @@ from servertools.domains.music.repository import (
 from servertools.domains.music.schemas import (
     ArtistVerdictOverrideRequest,
     ArtistVerdictResponse,
+    BridgeStatResponse,
+    FeedbackReconcileRequest,
+    FeedbackReconcileResponse,
     ListenBrainzSubmitRequest,
     ListenBrainzSubmitResponse,
     ListenBrainzValidateTokenResponse,
@@ -382,6 +386,69 @@ async def generate_mix(
         sync_youtube=effective_sync,
     )
     return _to_mix_response(mix)
+
+
+def _to_bridge_stat_response(stat: BridgeStatRecord) -> BridgeStatResponse:
+    return BridgeStatResponse(
+        bridge_strategy=stat.bridge_strategy,
+        bridge_genre=stat.bridge_genre,
+        shown_count=stat.shown_count,
+        played_count=stat.played_count,
+        loved_count=stat.loved_count,
+        skipped_count=stat.skipped_count,
+        updated_at=stat.updated_at.isoformat(),
+    )
+
+
+@router.post(
+    "/mixes/reconcile-feedback",
+    response_model=FeedbackReconcileResponse,
+    response_model_exclude_none=True,
+)
+async def reconcile_mix_feedback(
+    service: Annotated[DailyMixService, Depends(get_mix_service)],
+    body: Annotated[FeedbackReconcileRequest | None, Body()] = None,
+    lookback_days: Annotated[int | None, Query(ge=1, le=365)] = None,
+    profile: Annotated[str | None, Query(description="Optional profile slug filter")] = None,
+    match_window_days: Annotated[int | None, Query(ge=1, le=60)] = None,
+) -> FeedbackReconcileResponse:
+    effective_lookback = (
+        lookback_days if lookback_days is not None else (body.lookback_days if body else 30)
+    )
+    effective_profile = profile if profile is not None else (body.profile if body else None)
+    effective_window = (
+        match_window_days
+        if match_window_days is not None
+        else (body.match_window_days if body else 7)
+    )
+
+    res = service.reconcile_feedback(
+        lookback_days=effective_lookback,
+        profile_slug=effective_profile,
+        match_window_days=effective_window,
+    )
+    return FeedbackReconcileResponse(
+        mixes_scanned=res.mixes_scanned,
+        items_scanned=res.items_scanned,
+        items_updated=res.items_updated,
+        played_count=res.played_count,
+        loved_count=res.loved_count,
+        skipped_count=res.skipped_count,
+        ai_slop_count=res.ai_slop_count,
+        verdicts_flagged_ai_slop=res.verdicts_flagged_ai_slop,
+        bridge_stats=[_to_bridge_stat_response(s) for s in res.bridge_stats],
+    )
+
+
+@router.get(
+    "/bridge-stats",
+    response_model=list[BridgeStatResponse],
+    response_model_exclude_none=True,
+)
+async def list_bridge_stats(
+    service: Annotated[DailyMixService, Depends(get_mix_service)],
+) -> list[BridgeStatResponse]:
+    return [_to_bridge_stat_response(s) for s in service.list_bridge_stats()]
 
 
 @router.get(

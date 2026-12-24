@@ -130,6 +130,34 @@ class MixYouTubeSyncResponse(BaseModel):
     synced_at: str
 
 
+class BridgeStatResponse(BaseModel):
+    bridge_strategy: str
+    bridge_genre: str
+    shown_count: int
+    played_count: int
+    loved_count: int
+    skipped_count: int
+    updated_at: str
+
+
+class FeedbackReconcileRequest(BaseModel):
+    lookback_days: int = Field(default=30, ge=1, le=365)
+    profile: str | None = None
+    match_window_days: int = Field(default=7, ge=1, le=60)
+
+
+class FeedbackReconcileResponse(BaseModel):
+    mixes_scanned: int
+    items_scanned: int
+    items_updated: int
+    played_count: int
+    loved_count: int
+    skipped_count: int
+    ai_slop_count: int
+    verdicts_flagged_ai_slop: int
+    bridge_stats: list[BridgeStatResponse]
+
+
 class ScrobbleCreateRequest(BaseModel):
     artist: str = Field(min_length=1)
     track: str = Field(min_length=1)

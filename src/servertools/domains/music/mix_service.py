@@ -20,6 +20,7 @@ from servertools.domains.music.mb_client import (
 from servertools.domains.music.mix_repository import (
     DEFAULT_BUCKET_WEIGHTS,
     ArtistVerdictRepository,
+    BridgeStatRecord,
     BucketName,
     MixItemInput,
     MixProfile,
@@ -40,7 +41,9 @@ from servertools.domains.music.yt_music import (
 logger = logging.getLogger("servertools.music.mix")
 
 _FAVORITE_TAGS = ("liked", "loved")
-_NEGATIVE_TAGS = ("skip", "skipped", "ai-slop", "ai_slop", "disliked")
+_SKIP_TAGS = ("skip", "skipped", "disliked")
+_AI_SLOP_TAGS = ("ai-slop", "ai_slop")
+_NEGATIVE_TAGS = (*_SKIP_TAGS, *_AI_SLOP_TAGS)
 _HEAVY_SCROBBLE_ARTIST_THRESHOLD = 5
 _PRIMARY_SEED_COOLDOWN_DAYS = 7
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
@@ -280,6 +283,19 @@ class MixYouTubeSyncResult:
     synced_at: datetime
 
 
+@dataclass(frozen=True)
+class FeedbackReconcileResult:
+    mixes_scanned: int
+    items_scanned: int
+    items_updated: int
+    played_count: int
+    loved_count: int
+    skipped_count: int
+    ai_slop_count: int
+    verdicts_flagged_ai_slop: int
+    bridge_stats: tuple[BridgeStatRecord, ...]
+
+
 class DailyMixService:
     """4-bucket scrobble-seeded music discovery engine with Anti-AI-Slop gate and Gemma-4 arc."""
 
@@ -486,6 +502,158 @@ class DailyMixService:
             tracks_unresolved=len(queue.unresolved_tracks),
             unresolved_tracks=queue.unresolved_tracks,
             synced_at=synced_at,
+        )
+
+    def list_bridge_stats(self) -> list[BridgeStatRecord]:
+        return self._mixes.list_bridge_stats()
+
+    def reconcile_feedback(
+        self,
+        *,
+        lookback_days: int = 30,
+        profile_slug: str | None = None,
+        match_window_days: int = 7,
+    ) -> FeedbackReconcileResult:
+        """Match past mix items against incoming scrobbles & tags to update outcomes/stats."""
+        if not (1 <= lookback_days <= 365):
+            raise DomainError("lookback_days must be between 1 and 365")
+        if not (1 <= match_window_days <= 60):
+            raise DomainError("match_window_days must be between 1 and 60")
+
+        now = self._clock()
+        since = now - timedelta(days=lookback_days)
+        mixes = self._mixes.list_mixes_since(
+            since=since,
+            profile_slug=profile_slug,
+            limit=200,
+        )
+
+        if not mixes:
+            stats = self._mixes.rebuild_bridge_stats(now=now)
+            return FeedbackReconcileResult(
+                mixes_scanned=0,
+                items_scanned=0,
+                items_updated=0,
+                played_count=0,
+                loved_count=0,
+                skipped_count=0,
+                ai_slop_count=0,
+                verdicts_flagged_ai_slop=0,
+                bridge_stats=tuple(stats),
+            )
+
+        earliest_mix_at = min(m.created_at for m in mixes)
+        scrobbles = self._scrobbles.list_window(since=earliest_mix_at, limit=5000)
+        scrobble_times: dict[tuple[str, str], list[datetime]] = {}
+        for rec in scrobbles:
+            t_key = normalize_track_key(rec.artist, rec.track)
+            scrobble_times.setdefault(t_key, []).append(rec.played_at)
+
+        fav_tags = self._tags.list_tracks_by_tags(tags=_FAVORITE_TAGS, limit=1000)
+        skip_tags = self._tags.list_tracks_by_tags(tags=_SKIP_TAGS, limit=1000)
+        ai_slop_tags = self._tags.list_tracks_by_tags(tags=_AI_SLOP_TAGS, limit=1000)
+
+        fav_times: dict[tuple[str, str], list[datetime]] = {}
+        for tag_rec in fav_tags:
+            t_key = normalize_track_key(tag_rec.artist, tag_rec.track)
+            fav_times.setdefault(t_key, []).append(tag_rec.created_at)
+
+        skip_keys = {normalize_track_key(t.artist, t.track) for t in skip_tags}
+        ai_slop_keys = {normalize_track_key(t.artist, t.track) for t in ai_slop_tags}
+
+        # Identify the newest mix ID per profile to know which older mixes have rotated out
+        latest_mix_id_by_profile: dict[str, int] = {}
+        for mix in mixes:
+            prev_id = latest_mix_id_by_profile.get(mix.profile_slug)
+            if prev_id is None or mix.id > prev_id:
+                latest_mix_id_by_profile[mix.profile_slug] = mix.id
+
+        window_delta = timedelta(days=match_window_days)
+        items_scanned = 0
+        items_updated = 0
+        played_count = 0
+        loved_count = 0
+        skipped_count = 0
+        ai_slop_count = 0
+        verdicts_flagged = 0
+        flagged_artists: set[str] = set()
+
+        for mix in mixes:
+            mix_start = mix.created_at
+            mix_end = mix_start + window_delta
+            has_rotated = (
+                latest_mix_id_by_profile.get(mix.profile_slug) != mix.id
+                or now >= mix_end
+            )
+
+            for item in mix.items:
+                items_scanned += 1
+                t_key = normalize_track_key(item.artist, item.track)
+                played_in_window = any(
+                    mix_start <= ts <= mix_end for ts in scrobble_times.get(t_key, ())
+                )
+                loved_in_window = any(
+                    mix_start <= ts <= mix_end for ts in fav_times.get(t_key, ())
+                )
+                is_loved_track = t_key in fav_times
+
+                new_outcome: str | None = item.outcome
+                if t_key in ai_slop_keys:
+                    new_outcome = "ai_slop"
+                    a_key = normalize_artist_key(item.artist)
+                    if a_key not in flagged_artists:
+                        existing_v = self._verdicts.get_verdict(a_key)
+                        if existing_v is None or existing_v.verdict != "ai_slop":
+                            self._verdicts.upsert_verdict(
+                                artist_name=item.artist,
+                                mbid=item.artist_mbid,
+                                verdict="ai_slop",
+                                confidence=1.0,
+                                source="manual",
+                                signals={"feedback_tag": "ai-slop", "mix_id": mix.id},
+                                reason="Tagged ai-slop from mix feedback",
+                                updated_at=now,
+                            )
+                            verdicts_flagged += 1
+                        flagged_artists.add(a_key)
+                elif t_key in skip_keys:
+                    new_outcome = "skipped"
+                elif loved_in_window or (played_in_window and is_loved_track):
+                    new_outcome = "loved"
+                elif played_in_window:
+                    if item.outcome != "loved":
+                        new_outcome = "played"
+                elif has_rotated and item.outcome is None:
+                    new_outcome = "skipped"
+
+                if new_outcome is not None and new_outcome != item.outcome:
+                    self._mixes.update_mix_item_outcome(
+                        mix_id=mix.id,
+                        position=item.position,
+                        outcome=new_outcome,
+                    )
+                    items_updated += 1
+
+                if new_outcome == "loved":
+                    loved_count += 1
+                elif new_outcome == "played":
+                    played_count += 1
+                elif new_outcome == "skipped":
+                    skipped_count += 1
+                elif new_outcome == "ai_slop":
+                    ai_slop_count += 1
+
+        stats = self._mixes.rebuild_bridge_stats(now=now)
+        return FeedbackReconcileResult(
+            mixes_scanned=len(mixes),
+            items_scanned=items_scanned,
+            items_updated=items_updated,
+            played_count=played_count,
+            loved_count=loved_count,
+            skipped_count=skipped_count,
+            ai_slop_count=ai_slop_count,
+            verdicts_flagged_ai_slop=verdicts_flagged,
+            bridge_stats=tuple(stats),
         )
 
     # --- Main generation pipeline ---
@@ -1444,13 +1612,16 @@ class DailyMixService:
         local_artists: set[str] = set()
         want_total = quota + 2
 
-        # Read bridge feedback stats so skipped bridges are deprioritized and loved ones boosted
+        # Read bridge feedback stats so skipped bridges cool down and loved ones get boosted
         bridge_scores: dict[tuple[str, str], float] = {}
+        cooled_bridges: set[tuple[str, str]] = set()
         for stat in self._mixes.list_bridge_stats():
             key = (stat.bridge_strategy, stat.bridge_genre.lower())
             bridge_scores[key] = (
                 stat.loved_count * 2.5 + stat.played_count * 1.0 - stat.skipped_count * 1.5
             )
+            if stat.skipped_count >= 2 and stat.played_count == 0 and stat.loved_count == 0:
+                cooled_bridges.add(key)
 
         # Build candidate bridge queries rotating across Strategies A, B, and C
         bridge_plans: list[dict[str, Any]] = []
@@ -1513,29 +1684,37 @@ class DailyMixService:
             }
         )
 
-        # Sort plans slightly favoring positively scored strategies while keeping A/B/C variety
-        def plan_priority(plan: dict[str, Any]) -> tuple[int, float]:
+        # Sort plans favoring loved/played bridges, keeping A/B/C variety and cooling down duds
+        def plan_priority(plan: dict[str, Any]) -> tuple[int, int, float]:
+            key = (plan["strategy"], plan["genre"].lower())
+            cooldown_rank = 1 if key in cooled_bridges else 0
             strategy_rank = {
                 "sonic_dna_bridge": 0,
                 "cross_pollination": 1,
                 "era_geo_shift": 2,
             }.get(plan["strategy"], 3)
-            feedback = bridge_scores.get((plan["strategy"], plan["genre"].lower()), 0.0)
-            return (strategy_rank, -feedback)
+            feedback = bridge_scores.get(key, 0.0)
+            return (cooldown_rank, strategy_rank, -feedback)
 
-        # Ensure we try one of each strategy first before extra sonic_dna_bridge entries
+        # Try active (non-cooled) A/B/C strategies first, then cooled bridges only as last resort
         ordered_plans: list[dict[str, Any]] = []
-        by_strategy: dict[str, list[dict[str, Any]]] = {
+        active_by_strat: dict[str, list[dict[str, Any]]] = {
             "sonic_dna_bridge": [],
             "cross_pollination": [],
             "era_geo_shift": [],
         }
+        cooled_plans: list[dict[str, Any]] = []
         for plan in sorted(bridge_plans, key=plan_priority):
-            by_strategy.setdefault(plan["strategy"], []).append(plan)
-        while any(by_strategy.values()):
+            key = (plan["strategy"], plan["genre"].lower())
+            if key in cooled_bridges:
+                cooled_plans.append(plan)
+            else:
+                active_by_strat.setdefault(plan["strategy"], []).append(plan)
+        while any(active_by_strat.values()):
             for strat in ("sonic_dna_bridge", "cross_pollination", "era_geo_shift"):
-                if by_strategy[strat]:
-                    ordered_plans.append(by_strategy[strat].pop(0))
+                if active_by_strat[strat]:
+                    ordered_plans.append(active_by_strat[strat].pop(0))
+        ordered_plans.extend(cooled_plans)
 
         for plan in ordered_plans:
             if len(picked) + len(overflow) >= want_total:

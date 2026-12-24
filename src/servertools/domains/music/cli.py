@@ -119,6 +119,8 @@ async def execute_daily_mix(
                 "YOUTUBE_CLIENT_SECRET / YOUTUBE_REFRESH_TOKEN are not configured"
             )
 
+        feedback = service.reconcile_feedback(profile_slug=profile)
+
         mix = await service.generate_mix(
             profile_slug=profile,
             seed_artist=seed_artist,
@@ -140,6 +142,13 @@ async def execute_daily_mix(
             "queue_url": build_queue_url(video_ids),
             "youtube_playlist_id": mix.youtube_playlist_id,
             "synced_at": mix.synced_at.isoformat() if mix.synced_at else None,
+            "feedback_reconciled": {
+                "mixes_scanned": feedback.mixes_scanned,
+                "items_updated": feedback.items_updated,
+                "played": feedback.played_count,
+                "loved": feedback.loved_count,
+                "skipped": feedback.skipped_count,
+            },
         }
 
 

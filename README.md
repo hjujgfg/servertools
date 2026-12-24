@@ -97,3 +97,23 @@ install -m 644 deploy/servertools-videos-sync.timer.template \
 systemctl --user daemon-reload
 systemctl --user enable --now servertools-videos-sync.timer
 ```
+
+## Music Daily Mix & YouTube Music Sync Timer
+
+Generate a Daily Mix manually, run one-time YouTube OAuth setup, or install the daily `systemd --user` timer (`deploy/servertools-music-mix.{service,timer}.template`) on the VPS:
+
+```bash
+# One-time YouTube OAuth setup (Google Cloud Desktop app in Production mode):
+servertools-youtube-oauth --client-id "<ID>" --client-secret "<SECRET>" --manual
+
+# Run a single Daily Mix + feedback reconciliation + rolling YT Music sync:
+servertools-music-daily-mix --sync-youtube
+
+# Render & install daily systemd user timer (06:30):
+sed "s|__APP_DIR__|${PWD}|g" deploy/servertools-music-mix.service.template \
+  > ~/.config/systemd/user/servertools-music-mix.service
+install -m 644 deploy/servertools-music-mix.timer.template \
+  ~/.config/systemd/user/servertools-music-mix.timer
+systemctl --user daemon-reload
+systemctl --user enable --now servertools-music-mix.timer
+```
